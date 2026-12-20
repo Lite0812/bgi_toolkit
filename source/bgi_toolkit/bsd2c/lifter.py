@@ -323,6 +323,28 @@ def infer_result_usage(
                 return False
             return stack.pop()
 
+        # Imported/dynamic call: pop the callee name, then only the args for
+        # this callsite. A prior call result sitting below those pushes belongs
+        # to an earlier statement and must not count as "used".
+        if opcode == "f_01c":
+            if not stack:
+                return False
+            if stack.pop():
+                return True
+            if pending_nargs is not None:
+                arg_total = pending_nargs
+                pending_nargs = None
+                consumed = consume_dependency_args(stack, arg_total)
+                if any(consumed):
+                    return True
+            else:
+                while stack and not stack[-1]:
+                    stack.pop()
+            if any(stack):
+                return False
+            stack.append(False)
+            continue
+
         if opcode not in CORE_OPS:
             arg_total = pending_nargs if pending_nargs is not None else infer_call_arg_count_from_depth(len(stack), next_item)
             pending_nargs = None
@@ -332,6 +354,11 @@ def infer_result_usage(
             signature = builtin_signatures.get(opcode) if builtin_signatures is not None else None
             if signature is not None and signature.returns_value:
                 stack.append(False)
+                continue
+            # A completed void call that did not consume the pending result is a
+            # statement boundary: the result is unused.
+            if any(stack):
+                return False
             continue
 
         effect = stack_effect(instr)
@@ -946,7 +973,18 @@ def lift_block(
             if opcode == "f_01c" and stack and isinstance(stack[-1], StringLiteral):
                 target = stack.pop()
                 callee_name = target.value if isinstance(target, StringLiteral) else "f_01c"
-                fallback_arg_total = pending_nargs if pending_nargs is not None else infer_call_arg_count(stack, next_item)
+                # Restrict to values pushed since the last statement boundary.
+                # f_01c cannot know callee arity ahead of time; the callsite
+                # stack delta is the only safe upper bound.
+                statement_stack_depth = max(
+                    0, len(stack) - min(statement_stack_base_depth, len(stack))
+                )
+                if pending_nargs is not None:
+                    fallback_arg_total = pending_nargs
+                else:
+                    fallback_arg_total = infer_call_arg_count_from_depth(
+                        statement_stack_depth, next_item
+                    )
                 arg_total = script_arities.get(callee_name, fallback_arg_total)
                 signature = script_signatures.get(callee_name)
                 returns_value = signature is None or signature.returns_value
