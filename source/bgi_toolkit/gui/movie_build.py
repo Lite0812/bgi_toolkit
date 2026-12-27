@@ -37,9 +37,9 @@ class MovieBuildWidget(QWidget):
         folder=Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppConfigLocation))/'bgi_toolkit'
         folder.mkdir(parents=True,exist_ok=True)
         self.settings=QSettings(str(folder/'movie_build.ini'),QSettings.Format.IniFormat)
-        layout=QVBoxLayout(self);layout.setContentsMargins(8,8,8,8)
+        layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.setSpacing(0)
         scroll=QScrollArea();scroll.setObjectName('ToolPageScrollArea');scroll.viewport().setObjectName('ToolPageViewport');scroll.setWidgetResizable(True);scroll.setFrameShape(QFrame.Shape.NoFrame)
-        content=QWidget();content.setObjectName('ToolPageSurface');box=QVBoxLayout(content);box.setSpacing(12)
+        content=QWidget();content.setObjectName('ToolPageSurface');box=QVBoxLayout(content);box.setContentsMargins(16,12,16,12);box.setSpacing(10)
         hint=ui_widget(QLabel, tr('将帧图片目录或视频编码为 BM。帧文件按数字顺序排列，尺寸须一致。当前写入完整帧，文件较大；颜色为有损 DCT，透明通道无损。视频音轨请用音频工具单独处理。'))
         hint.setWordWrap(True);hint.setObjectName('TipLabel');box.addWidget(hint)
         form=FormGrid()
@@ -79,7 +79,10 @@ class MovieBuildWidget(QWidget):
         row=QHBoxLayout();self.status=ui_widget(QLabel, tr('就绪'));row.addWidget(self.status);row.addStretch()
         self.cancel_button=ui_widget(QPushButton, tr('取消'));self.cancel_button.setEnabled(False);self.cancel_button.clicked.connect(self.cancel)
         self.run_button=ui_widget(QPushButton, tr('生成 BM'));self.run_button.setObjectName('PrimaryButton');self.run_button.clicked.connect(self.start)
-        row.addWidget(self.cancel_button);row.addWidget(self.run_button);layout.addLayout(row)
+        row.addWidget(self.cancel_button);row.addWidget(self.run_button)
+        footer=QFrame();footer.setObjectName('ToolFooter')
+        footer_layout=QVBoxLayout(footer);footer_layout.setContentsMargins(16,10,16,12);footer_layout.setSpacing(0)
+        footer_layout.addLayout(row);layout.addWidget(footer)
         self.input_edit.textChanged.connect(self._sync_timing_controls)
         self._sync_timing_controls()
     def _sync_timing_controls(self, *_):

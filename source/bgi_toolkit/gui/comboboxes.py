@@ -3,7 +3,42 @@ from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPalette, QPen, QPolygonF, QRegion
-from PyQt6.QtWidgets import QFrame, QListView, QStyle, QStyledItemDelegate
+from PyQt6.QtWidgets import QAbstractItemView, QFrame, QListView, QStyle, QStyledItemDelegate
+
+from .controls import install_wheel_guards
+
+
+def _inside_item_view(widget) -> bool:
+    parent = widget.parentWidget()
+    while parent is not None:
+        if isinstance(parent, QAbstractItemView):
+            return True
+        parent = parent.parentWidget()
+    return False
+
+
+def sync_combo_width(combo) -> None:
+    """Keep closed combo boxes wide enough for their widest item without clipping."""
+    if _inside_item_view(combo):
+        return
+    fm = combo.fontMetrics()
+    text_width = max((fm.horizontalAdvance(combo.itemText(i)) for i in range(combo.count())), default=0)
+    # 10px left padding + 4px right padding + 26px drop-down + 2px border = 42px overhead, plus breathing room.
+    needed = min(420, max(92, text_width + 58))
+    if combo.minimumWidth() == combo.maximumWidth() and combo.maximumWidth() < 420:
+        base = getattr(combo, '_combo_base_width', combo.maximumWidth())
+        combo._combo_base_width = base
+        combo.setFixedWidth(min(420, max(base, needed)))
+    else:
+        base_min = getattr(combo, '_combo_base_min_width', combo.minimumWidth())
+        combo._combo_base_min_width = base_min
+        target_min = max(base_min, needed)
+        combo.setMinimumWidth(target_min)
+        if combo.maximumWidth() < target_min and combo.maximumWidth() < 16777215:
+            combo.setMaximumWidth(min(420, target_min))
+    view = combo.view()
+    if view is not None:
+        view.setMinimumWidth(min(480, max(164, combo.minimumWidth(), text_width + 64)))
 
 
 class PopupSurface(QObject):
@@ -77,8 +112,8 @@ def apply_combo_theme(combo, palette, dark):
     view.setPalette(palette)
     row_height = max(36, combo.fontMetrics().height() + 16)
     view.setMinimumHeight(min(combo.count(), combo.maxVisibleItems()) * row_height + 8)
-    text_width = max((combo.fontMetrics().horizontalAdvance(combo.itemText(i)) for i in range(combo.count())), default=0)
-    view.setMinimumWidth(min(480, max(164, text_width + 60)))
+    sync_combo_width(combo)
+    install_wheel_guards(combo)
     panel, text, border = ('#242830', '#f0f1f4', '#414956') if dark else ('#ffffff', '#242934', '#dce1e9')
     view.setStyleSheet(f'''
         QListView#ComboList {{ background:{panel}; color:{text}; border:0;
@@ -117,11 +152,11 @@ def combo_stylesheet(dark):
     arrow = (Path(__file__).parent / 'icons' / f'chevron-{"dark" if dark else "light"}.svg').as_posix()
     return f'''
         QComboBox {{ background:{field}; color:{text}; border:1px solid {border};
-            border-radius:7px; min-height:22px; padding:6px 32px 6px 10px; combobox-popup:0; }}
+            border-radius:7px; min-height:22px; padding:6px 4px 6px 10px; combobox-popup:0; }}
         QComboBox:hover {{ border-color:{muted}; }}
         QComboBox:focus, QComboBox:on {{ border-color:{accent}; }}
         QComboBox:disabled {{ color:{muted}; }}
         QComboBox::drop-down {{ subcontrol-origin:padding; subcontrol-position:top right;
-            width:28px; border:0; background:transparent; }}
+            width:26px; border:0; background:transparent; }}
         QComboBox::down-arrow {{ image:url("{arrow}"); width:12px; height:12px; }}
     '''

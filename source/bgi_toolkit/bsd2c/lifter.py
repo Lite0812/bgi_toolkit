@@ -726,7 +726,10 @@ def lift_block(
         if opcode == "store_base":
             value = pop_expr(stack, "store_base")
             block.body.append(match_stack_adjust(value))
-            statement_stack_base_depth = len(stack)
+            # Inline stack allocations (e.g. selection option buffers) run while
+            # earlier call arguments are already live on the stack; never raise the
+            # statement boundary above those pending arguments.
+            statement_stack_base_depth = min(statement_stack_base_depth, len(stack))
             index += 1
             continue
 
@@ -769,7 +772,7 @@ def lift_block(
             value = pop_expr(stack, "move_value")
             target = as_lvalue(pop_expr(stack, "move_target"), size)
             block.body.append(AssignStmt(target=target, value=value))
-            statement_stack_base_depth = len(stack)
+            statement_stack_base_depth = min(statement_stack_base_depth, len(stack))
             index += 1
             continue
 

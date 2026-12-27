@@ -67,6 +67,8 @@ class AssetToolWidget(QWidget):
     def _build_page(self, operation, title):
         page = QWidget()
         outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
         scroll = QScrollArea()
         scroll.setObjectName('ToolPageScrollArea')
         scroll.setWidgetResizable(True)
@@ -74,6 +76,7 @@ class AssetToolWidget(QWidget):
         scroll.viewport().setObjectName('ToolPageViewport')
         content = QWidget(); content.setObjectName('ToolPageSurface')
         layout = QVBoxLayout(content)
+        layout.setContentsMargins(16, 12, 16, 12)
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
         descriptions = {
@@ -157,7 +160,12 @@ class AssetToolWidget(QWidget):
             buttons.addWidget(open_output)
         buttons.addStretch(1); buttons.addWidget(stop); buttons.addWidget(run)
         buttons.setSpacing(8)
-        layout.addStretch(); outer.addLayout(buttons)
+        footer = QFrame(); footer.setObjectName('ToolFooter')
+        footer_layout = QVBoxLayout(footer)
+        footer_layout.setContentsMargins(16, 10, 16, 12)
+        footer_layout.setSpacing(0)
+        footer_layout.addLayout(buttons)
+        layout.addStretch(); outer.addWidget(footer)
         self._pages[operation] = {'input': source, 'output': output, 'controls': controls,
                                  'run': run, 'last_auto': ''}
         source.textChanged.connect(lambda: self._sync_output(operation))

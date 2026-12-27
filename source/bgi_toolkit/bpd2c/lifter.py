@@ -161,6 +161,52 @@ def code_ref_name(text: str) -> str:
     return f"local_{value & 0x3FFF:04x}"
 
 
+def frame_ref_name(text: str) -> str:
+    value = parse_int(text)
+    if value is None:
+        return f"code_ref_load(vm, {text.strip()})"
+    return f"local_{value & 0xFFFF:04x}"
+
+
+def test_ref_name(text: str) -> str:
+    value = parse_int(text)
+    if value is None:
+        return f"code_ref_load(vm, {text.strip()})"
+    return f"local_{value & 0x7FFF:04x}"
+
+
+def test_ref_condition(value: Expression, ref_text: str) -> Expression:
+    encoded = parse_int(ref_text)
+    if encoded is None or (encoded & 0x8000):
+        return value
+    return unary_expr("!", value)
+
+
+def _sprintf_format_arg_count(format_literal: str) -> int | None:
+    token = format_literal.strip()
+    if len(token) < 2 or token[0] not in {'"', "'"}:
+        return None
+    try:
+        pattern = json.loads(token) if token[0] == '"' else ast.literal_eval(token)
+    except (json.JSONDecodeError, SyntaxError, ValueError):
+        return None
+    if not isinstance(pattern, str):
+        return None
+    count = 0
+    for match in re.finditer(
+        r"%(?:%|[-+ #0]*(?P<width>\*|\d+)?(?:\.(?P<precision>\*|\d+))?[hljztL]{0,2}[A-Za-z])",
+        pattern,
+    ):
+        if match.group(0) == "%%":
+            continue
+        count += 1
+        if match.group("width") == "*":
+            count += 1
+        if match.group("precision") == "*":
+            count += 1
+    return count
+
+
 def code_ref_type_id(text: str) -> int:
     value = parse_int(text)
     return ((value or 0) >> 14) & 3
@@ -223,7 +269,7 @@ def local_slot_name(address: str) -> str | None:
         value = int(delta.group("delta"), 0)
         offset += value if delta.group("operator") == "+" else -value
         position = delta.end()
-    return f"local_{offset & 0x7FFF:04x}"
+    return f"local_{offset & 0xFFFF:04x}"
 
 
 def direct_load_text(address: str, type_id: int) -> str | None:
@@ -779,7 +825,7 @@ def immediate_call_result_counts(module: AssemblyModule) -> dict[int, int]:
             if (
                 isinstance(consumer, AsmInstruction)
                 and consumer.opcode == "jc"
-                and clears_input_stack
+                and (clears_input_stack or item.opcode in DEFERRED_RESULT_OPCODES)
             ):
                 count = 1
         # A BP call result can remain on the VM evaluation stack while the
@@ -918,7 +964,33 @@ class BlockLifter:
                 100,
                 value.source_lines,
                 value_type=value.value_type,
+                materialized_call=True,
             )
+
+    def _discard_leading_materialized_calls(self) -> None:
+        while self.stack and self.stack[0].materialized_call:
+            expr = self.stack.pop(0)
+            self.block.statements.append(
+                Statement("effect", f"(void)({expr.text});", expr.source_lines)
+            )
+
+    def _drain_greedy_args(self) -> list[Expression]:
+        self._discard_leading_materialized_calls()
+        args = list(self.stack)
+        self.stack.clear()
+        return args
+
+    def _drain_return_values(self) -> list[Expression]:
+        kept: list[Expression] = []
+        for expr in self.stack:
+            if expr.materialized_call:
+                self.block.statements.append(
+                    Statement("effect", f"(void)({expr.text});", expr.source_lines)
+                )
+            else:
+                kept.append(expr)
+        self.stack.clear()
+        return kept
 
     def statement(
         self,
@@ -1055,11 +1127,18 @@ class BlockLifter:
                 return True
             self.push(Expression(global_ref_name(args[0]), 100, (instr.line_no,)))
             return True
-        if op in {"load_base_typed", "load_code_ref32"} and args:
+        if op == "load_base_typed" and args:
             self.push(Expression(code_ref_name(args[0]), 100, (instr.line_no,)))
             return True
-        if op in {"load_base_typed_add", "load_code_ref_add_imm"} and len(args) >= 2:
+        if op == "load_code_ref32" and args:
+            self.push(Expression(frame_ref_name(args[0]), 100, (instr.line_no,)))
+            return True
+        if op == "load_base_typed_add" and len(args) >= 2:
             base = Expression(code_ref_name(args[0]), 100, (instr.line_no,))
+            self.push(binary_expr(base, "+", imm_expr(args[1], instr.line_no), 60))
+            return True
+        if op == "load_code_ref_add_imm" and len(args) >= 2:
+            base = Expression(frame_ref_name(args[0]), 100, (instr.line_no,))
             self.push(binary_expr(base, "+", imm_expr(args[1], instr.line_no), 60))
             return True
         if op == "shift_base_typed" and len(args) >= 2:
@@ -1073,14 +1152,14 @@ class BlockLifter:
             return True
         if op == "load_code_ref_indexed_typed" and len(args) >= 3:
             self.push(Expression(
-                f"load_indexed({code_ref_name(args[0])}, {c_int(args[1])}, {c_int(args[2])})",
+                f"load_indexed({frame_ref_name(args[0])}, {c_int(args[1])}, {c_int(args[2])})",
                 100,
                 (instr.line_no,),
             ))
             return True
         if op == "load_code_ref_scaled_add" and len(args) >= 2:
             base = self.pop()
-            index = Expression(code_ref_name(args[0]), 100, (instr.line_no,))
+            index = Expression(frame_ref_name(args[0]), 100, (instr.line_no,))
             scaled = binary_expr(index, "*", imm_expr(args[1], instr.line_no), 70)
             self.push(binary_expr(base, "+", scaled, 60))
             return True
@@ -1110,7 +1189,7 @@ class BlockLifter:
             return True
         if op == "load_affine_imm" and len(args) >= 3:
             base = imm_expr(args[0], instr.line_no)
-            index = Expression(code_ref_name(args[1]), 100, (instr.line_no,))
+            index = Expression(frame_ref_name(args[1]), 100, (instr.line_no,))
             scaled = binary_expr(index, "*", imm_expr(args[2], instr.line_no), 70)
             self.push(binary_expr(base, "+", scaled, 60))
             return True
@@ -1125,9 +1204,9 @@ class BlockLifter:
             self.push(binary_expr(base, "+", scaled, 60))
             return True
         if op == "load_affine_stack" and len(args) >= 4:
-            base = Expression(code_ref_name(args[0]), 100, (instr.line_no,))
+            base = Expression(frame_ref_name(args[0]), 100, (instr.line_no,))
             base = binary_expr(base, "+", imm_expr(args[1], instr.line_no), 60)
-            index = Expression(code_ref_name(args[2]), 100, (instr.line_no,))
+            index = Expression(frame_ref_name(args[2]), 100, (instr.line_no,))
             scaled = binary_expr(index, "*", imm_expr(args[3], instr.line_no), 70)
             self.push(binary_expr(base, "+", scaled, 60))
             return True
@@ -1239,12 +1318,19 @@ class BlockLifter:
             self.statement("store", f"{code_ref_name(args[0])} = {value.text};", instr, value)
             return True
         if op == "store_rel_typed_imm" and len(args) >= 3:
-            self.statement("store", f"{code_ref_name(args[0])} = {c_int(args[2])};", instr)
+            self.statement("store", f"{frame_ref_name(args[0])} = {c_int(args[2])};", instr)
             return True
         if op == "store_code_ref_indexed_typed" and len(args) >= 4:
-            value = self.pop()
-            rendered = ", ".join(c_int(arg) for arg in args[:4])
-            self.statement("store", f"code_ref_indexed_store({rendered}, {value.text});", instr, value)
+            base = Expression(frame_ref_name(args[0]), 100, (instr.line_no,))
+            target = binary_expr(base, "+", imm_expr(args[1], instr.line_no), 60)
+            value = imm_expr(args[3], instr.line_no)
+            self.statement(
+                "store",
+                store_text(target, value, args[2]),
+                instr,
+                target,
+                value,
+            )
             return True
         if op == "store_indexed_value" and len(args) >= 3:
             base_value, target = self.pop(), self.pop()
@@ -1275,7 +1361,7 @@ class BlockLifter:
         if op == "store_rel_add32" and len(args) >= 3:
             source = Expression(code_ref_name(args[1]), 100, (instr.line_no,))
             value = binary_expr(source, "+", imm_expr(args[2], instr.line_no), 60)
-            self.statement("store", f"{code_ref_name(args[0])} = {value.text};", instr, value)
+            self.statement("store", f"{frame_ref_name(args[0])} = {value.text};", instr, value)
             return True
         if op == "store_rel_add_value" and len(args) >= 3:
             target = self.pop()
@@ -1287,14 +1373,14 @@ class BlockLifter:
             source = Expression(code_ref_name(args[2]), 100, (instr.line_no,))
             scaled = binary_expr(source, "*", imm_expr(args[3], instr.line_no), 70)
             value = binary_expr(imm_expr(args[1], instr.line_no), "+", scaled, 60)
-            self.statement("store", f"{code_ref_name(args[0])} = {value.text};", instr, value)
+            self.statement("store", f"{frame_ref_name(args[0])} = {value.text};", instr, value)
             return True
         if op == "store_affine_rel" and len(args) >= 5:
-            base = Expression(code_ref_name(args[1]), 100, (instr.line_no,))
+            base = Expression(frame_ref_name(args[1]), 100, (instr.line_no,))
             source = Expression(code_ref_name(args[3]), 100, (instr.line_no,))
             scaled = binary_expr(source, "*", imm_expr(args[4], instr.line_no), 70)
             value = binary_expr(binary_expr(base, "+", imm_expr(args[2], instr.line_no), 60), "+", scaled, 60)
-            self.statement("store", f"{code_ref_name(args[0])} = {value.text};", instr, value)
+            self.statement("store", f"{frame_ref_name(args[0])} = {value.text};", instr, value)
             return True
         if op == "store_indirect_imm" and len(args) >= 3:
             base = Expression(code_ref_name(args[0]), 100, (instr.line_no,))
@@ -1309,13 +1395,13 @@ class BlockLifter:
             )
             return True
         if op == "store_indirect_add32" and len(args) >= 4:
-            base = Expression(code_ref_name(args[0]), 100, (instr.line_no,))
+            base = Expression(frame_ref_name(args[0]), 100, (instr.line_no,))
             target = binary_expr(base, "+", imm_expr(args[1], instr.line_no), 60)
             source = Expression(code_ref_name(args[2]), 100, (instr.line_no,))
             value = binary_expr(source, "+", imm_expr(args[3], instr.line_no), 60)
             self.statement(
                 "store",
-                store_text(target, value, str(code_ref_type_id(args[0]))),
+                store_text(target, value, str(code_ref_type_id(args[2]))),
                 instr,
                 target,
                 value,
@@ -1390,12 +1476,12 @@ class BlockLifter:
             self.push(flag_expr(self.pop(), imm_expr(args[1], instr.line_no), args[0], instr.line_no))
             return True
         if op == "cmp_code_ref_imm" and len(args) >= 3:
-            value = Expression(code_ref_name(args[1]), 100, (instr.line_no,))
+            value = Expression(frame_ref_name(args[1]), 100, (instr.line_no,))
             self.push(flag_expr(value, imm_expr(args[2], instr.line_no), args[0], instr.line_no))
             return True
         if op == "cmp_code_ref_indexed_imm" and len(args) >= 5:
             value = Expression(
-                f"load_indexed({code_ref_name(args[1])}, {c_int(args[2])}, {c_int(args[3])})",
+                f"load_indexed({frame_ref_name(args[1])}, {c_int(args[2])}, {c_int(args[3])})",
                 100,
                 (instr.line_no,),
             )
@@ -1428,18 +1514,21 @@ class BlockLifter:
             self.push(call_expr("memory_equals", [left, right, length], instr.line_no))
             return True
         if op == "sprintf":
-            values = list(self.stack)
-            self.stack.clear()
-            if len(values) >= 2:
+            if len(self.stack) >= 2:
                 # The fixed target/format operands are pushed last, while the
                 # variadic values are consumed from the VM stack top first.
                 # Render those values in pop order so they line up with the
                 # format string's left-to-right conversion specifiers.
-                extras = list(reversed(values[:-2]))
-                target, format_string = values[-2], values[-1]
+                format_string = self.pop()
+                target = self.pop()
+                spec_count = _sprintf_format_arg_count(format_string.text)
+                if spec_count is not None and spec_count <= len(self.stack):
+                    extras = [self.pop() for _ in range(spec_count)]
+                else:
+                    extras = list(reversed(self._drain_greedy_args()))
                 call_args = [target, format_string] + extras
             else:
-                call_args = values
+                call_args = self._drain_greedy_args()
             self.statement("effect", f"sprintf({', '.join(arg.text for arg in call_args)});", instr, *call_args)
             return True
         if op == "strlower_inplace":
@@ -1469,7 +1558,7 @@ class BlockLifter:
             return True
         if op == "memcpy_rel_stack" and len(args) >= 2:
             target = self.pop()
-            source = Expression(code_address_name(args[0]), 100, (instr.line_no,))
+            source = Expression(frame_address_name(args[0]), 100, (instr.line_no,))
             byte_count = parse_int(args[1])
             size = c_int(args[1]) if byte_count is None else recovered_copy_size(target.text, byte_count)
             self.statement("effect", f"memcpy({target.text}, {source.text}, {size});", instr, target, source)
@@ -1548,14 +1637,14 @@ class BlockLifter:
             self.branch(instr, condition, target)
             return True
         if op == "jc_cmp_code_ref_imm" and len(args) >= 4:
-            left = Expression(code_ref_name(args[2]), 100, (instr.line_no,))
+            left = Expression(frame_ref_name(args[2]), 100, (instr.line_no,))
             condition = jump_flag_expr(left, imm_expr(args[3], instr.line_no), args[0], instr.line_no)
             target = args[1].strip()
             self.branch(instr, condition, target)
             return True
         if op == "jc_cmp_code_ref_indexed_imm" and len(args) >= 6:
             left = Expression(
-                f"load_indexed({code_ref_name(args[2])}, {c_int(args[3])}, {c_int(args[4])})",
+                f"load_indexed({frame_ref_name(args[2])}, {c_int(args[3])}, {c_int(args[4])})",
                 100,
                 (instr.line_no,),
             )
@@ -1566,13 +1655,15 @@ class BlockLifter:
         if op in {"jc_test_code_ref", "jc_test_code_ref_indexed"} and args:
             target = args[0].strip()
             if op == "jc_test_code_ref" and len(args) >= 2:
-                condition = Expression(code_ref_name(args[1]), 100, (instr.line_no,))
+                base_condition = Expression(test_ref_name(args[1]), 100, (instr.line_no,))
+                condition = test_ref_condition(base_condition, args[1])
             elif len(args) >= 4:
-                condition = Expression(
-                    f"load_indexed({code_ref_name(args[1])}, {c_int(args[2])}, {c_int(args[3])})",
+                base_condition = Expression(
+                    f"load_indexed({test_ref_name(args[1])}, {c_int(args[2])}, {c_int(args[3])})",
                     100,
                     (instr.line_no,),
                 )
+                condition = test_ref_condition(base_condition, args[1])
             else:
                 rendered = ", ".join(c_int(arg) for arg in args[1:])
                 condition = Expression(f"{op}_condition(vm{', ' if rendered else ''}{rendered})", 100, (instr.line_no,))
@@ -1596,8 +1687,7 @@ class BlockLifter:
                 target = target_match.group("label")
                 argument_count = self.direct_call_argument_counts.get(target)
                 if argument_count is None:
-                    call_args = list(self.stack)
-                    self.stack.clear()
+                    call_args = self._drain_greedy_args()
                 else:
                     take = min(len(self.stack), argument_count)
                     call_args = self.stack[-take:] if take else []
@@ -1621,8 +1711,7 @@ class BlockLifter:
             else:
                 hint = self.dynamic_call_hints_by_line.get(instr.line_no)
                 if hint is None:
-                    call_args = list(self.stack)
-                    self.stack.clear()
+                    call_args = self._drain_greedy_args()
                     result_count = None
                 else:
                     argument_count, result_count = hint
@@ -1654,8 +1743,7 @@ class BlockLifter:
             if target is not None:
                 argument_count = self.direct_call_argument_counts.get(target)
                 if argument_count is None:
-                    call_args = list(self.stack)
-                    self.stack.clear()
+                    call_args = self._drain_greedy_args()
                 else:
                     take = min(len(self.stack), argument_count)
                     call_args = self.stack[-take:] if take else []
@@ -1676,16 +1764,14 @@ class BlockLifter:
                     result_count=self.direct_call_result_counts.get(target),
                 )
             else:
-                call_args = list(self.stack)
-                self.stack.clear()
+                call_args = self._drain_greedy_args()
                 rendered = ", ".join([c_int(args[0])] + [arg.text for arg in call_args])
                 self.call(instr, f"call_relative({rendered});", *call_args)
             return True
         if op == "call_ptr" and args:
             hint = self.dynamic_call_hints_by_line.get(instr.line_no)
             if hint is None:
-                call_args = list(self.stack)
-                self.stack.clear()
+                call_args = self._drain_greedy_args()
                 result_count = None
             else:
                 argument_count, result_count = hint
@@ -1708,8 +1794,7 @@ class BlockLifter:
             )
             return True
         if op == "ret":
-            return_values = list(self.stack)
-            self.stack.clear()
+            return_values = self._drain_return_values()
             if not return_values:
                 text = "return;"
             elif len(return_values) == 1:
@@ -1726,8 +1811,7 @@ class BlockLifter:
             return False
 
         if semantics.argument_count is None:
-            call_args = list(self.stack)
-            self.stack.clear()
+            call_args = self._drain_greedy_args()
         else:
             take = min(len(self.stack), semantics.argument_count)
             call_args = self.stack[-take:] if take else []
@@ -4115,6 +4199,14 @@ def fold_edge_stack_returns(blocks: list[BasicBlock]) -> None:
         )
         if return_statement is None:
             continue
+        meaningful = [
+            statement
+            for statement in target.statements
+            if statement is not return_statement
+            and statement.kind not in {"state", "trace"}
+        ]
+        if meaningful:
+            continue
 
         candidates: list[tuple[int, list[Statement], list[str]]] = []
         for source_index in predecessors[target_index]:
@@ -4470,6 +4562,13 @@ def fold_constant_branches(blocks: list[BasicBlock]) -> None:
                 rewritten.append(statement)
                 continue
             rewritten.append(statement)
+            if (
+                "&local_" in statement.text
+                or statement.kind in {"call", "effect"}
+                or (statement.kind == "store" and assignment is None)
+            ):
+                constants.clear()
+                continue
             if assignment is not None:
                 if constant is None:
                     constants.pop(assignment.group("name"), None)
@@ -4552,62 +4651,90 @@ def fold_two_stage_terminal_guards(blocks: list[BasicBlock]) -> None:
 
 def fold_repeated_branch_targets(blocks: list[BasicBlock]) -> None:
     """Combine adjacent short-circuit branches that jump to the same target."""
-    index_by_label = {block.label: index for index, block in enumerate(blocks)}
-    predecessors: dict[int, set[int]] = {index: set() for index in range(len(blocks))}
-    for source_index, block in enumerate(blocks):
-        for successor in block.successors:
-            target_index = index_by_label.get(successor)
-            if target_index is not None:
-                predecessors[target_index].add(source_index)
+    max_iterations = max(1, len(blocks))
+    for _ in range(max_iterations):
+        changed = False
+        index_by_label = {block.label: index for index, block in enumerate(blocks)}
+        predecessors: dict[int, set[int]] = {index: set() for index in range(len(blocks))}
+        for source_index, block in enumerate(blocks):
+            for successor in block.successors:
+                target_index = index_by_label.get(successor)
+                if target_index is not None:
+                    predecessors[target_index].add(source_index)
 
-    for source_index in range(len(blocks) - 2):
-        guard_index = source_index + 1
-        source = blocks[source_index]
-        guard = blocks[guard_index]
-        first = next(
-            (
-                statement
-                for statement in reversed(source.statements)
-                if statement.kind in {"branch", "jump", "return", "jump_dynamic"}
-            ),
-            None,
-        )
-        second = next(
-            (
-                statement
-                for statement in reversed(guard.statements)
-                if statement.kind in {"branch", "jump", "return", "jump_dynamic"}
-            ),
-            None,
-        )
-        if (
-            first is None
-            or second is None
-            or first.kind != "branch"
-            or second.kind != "branch"
-            or not first.condition
-            or not second.condition
-            or first.target != second.target
-            or predecessors[guard_index] != {source_index}
-            or guard.label not in source.successors
-        ):
-            continue
-        if any(
-            statement is not second and statement.kind not in {"state", "trace"}
-            for statement in guard.statements
-        ):
-            continue
-        fallthrough = blocks[guard_index + 1].label
-        if set(guard.successors) != {first.target, fallthrough}:
-            continue
+        for source_index in range(len(blocks) - 2):
+            source = blocks[source_index]
+            first = next(
+                (
+                    statement
+                    for statement in reversed(source.statements)
+                    if statement.kind in {"branch", "jump", "return", "jump_dynamic"}
+                ),
+                None,
+            )
+            if (
+                first is None
+                or first.kind != "branch"
+                or not first.condition
+                or not first.target
+            ):
+                continue
+            guard_index = source_index + 1
+            skipped_forwarders: set[int] = set()
+            while guard_index < len(blocks) - 1:
+                candidate = blocks[guard_index]
+                if any(
+                    statement.kind not in {"state", "trace"}
+                    for statement in candidate.statements
+                ):
+                    break
+                if (
+                    predecessors[guard_index] - skipped_forwarders
+                    or candidate.successors != [blocks[guard_index + 1].label]
+                ):
+                    break
+                skipped_forwarders.add(guard_index)
+                guard_index += 1
+            if guard_index >= len(blocks) - 1:
+                continue
+            guard = blocks[guard_index]
+            second = next(
+                (
+                    statement
+                    for statement in reversed(guard.statements)
+                    if statement.kind in {"branch", "jump", "return", "jump_dynamic"}
+                ),
+                None,
+            )
+            if (
+                second is None
+                or second.kind != "branch"
+                or not second.condition
+                or first.target != second.target
+                or (predecessors[guard_index] - skipped_forwarders) != {source_index}
+                or guard.label not in source.successors
+            ):
+                continue
+            if any(
+                statement is not second and statement.kind not in {"state", "trace"}
+                for statement in guard.statements
+            ):
+                continue
+            fallthrough = blocks[guard_index + 1].label
+            if set(guard.successors) != {first.target, fallthrough}:
+                continue
 
-        first.condition = f"({first.condition}) || ({second.condition})"
-        first.text = f"if ({first.condition}) goto {first.target};"
-        first.source_lines = merge_lines(first.source_lines, second.source_lines)
-        guard.statements = [statement for statement in guard.statements if statement is not second]
-        guard.successors = [fallthrough]
+            first.condition = f"({first.condition}) || ({second.condition})"
+            first.text = f"if ({first.condition}) goto {first.target};"
+            first.source_lines = merge_lines(first.source_lines, second.source_lines)
+            guard.statements = [statement for statement in guard.statements if statement is not second]
+            guard.successors = [fallthrough]
+            changed = True
 
-    build_successors(blocks)
+        build_successors(blocks)
+        if not changed:
+            break
+        thread_empty_forwarders(blocks)
 
 
 def thread_empty_forwarders(blocks: list[BasicBlock]) -> None:

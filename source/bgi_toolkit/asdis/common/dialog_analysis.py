@@ -238,18 +238,20 @@ def _analyze_calls(lines):
                     args = [arg for pos, expr in enumerate(call.args, 1)
                         if (arg := _literal_argument(expand_expr_with_reaching_values(expr, state) if state else expr, pos, lines)) is not None]
                     selection = selections.get(index)
+                    outline_position = 3 if selection is not None and len(call.args) >= 3 else None
                     if selection is not None:
                         options, _ = selection
+                        if outline_position is not None:
+                            for arg in args:
+                                if arg.position == outline_position:
+                                    arg.label = "选择提示 · 参数 3"
                         for position, expr in enumerate(options, len(call.args) + 1):
                             arg = _literal_argument(expr, position, lines)
                             if arg is not None:
                                 arg.label = f"选项 {position - len(call.args)} · 缓冲区"
                                 args.append(arg)
-                        for arg in args:
-                            if arg.position == 3:
-                                arg.label = "选择提示 · 参数 3"
                     calls.append(TextCall(call.callee, item.line_no, args, len(call.args),
-                        selection=selection is not None, outline_position=3 if selection is not None else None))
+                        selection=selection is not None, outline_position=outline_position))
                 if index < len(block.body):
                     stmt = block.body[index]
                     if isinstance(stmt, AssignStmt) and isinstance(stmt.target, LocalVar):

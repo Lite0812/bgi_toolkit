@@ -1875,8 +1875,8 @@ ops = {
 0xDB: ('', 'cmp_code_ref_indexed_imm(%#x, %#x, %#x, %d, %d)', None), # 对 code-ref 索引 typed 值与立即数执行 flag 谓词/逻辑，结果压栈。
 0xDC: ('', 'jc_cmp_code_ref_imm(%#x, L%05x, %#x, %d)', None), # 对 code-ref 32 位值与立即数执行 flag 逻辑，按判定规则跳转。
 0xDD: ('', 'jc_cmp_code_ref_indexed_imm(%#x, L%05x, %#x, %#x, %d, %d)', None), # 对 code-ref 索引 typed 值与立即数执行 flag 逻辑，按判定规则跳转。
-0xDE: ('', 'jc_test_code_ref(L%05x, %#x)', None), # 对 code-ref 32 位值做零/非零测试并跳转。
-0xDF: ('', 'jc_test_code_ref_indexed(L%05x, %#x, %#x, %d)', None), # 对 code-ref 索引 typed 值做零/非零测试并跳转。
+0xDE: ('', 'jc_test_code_ref(L%05x, %#x)', None), # 对 code-ref(低15位帧偏移) 32 位值做零/非零测试并跳转：bit15=0(正ref)判零跳转，bit15=1(负ref)判非零跳转。
+0xDF: ('', 'jc_test_code_ref_indexed(L%05x, %#x, %#x, %d)', None), # 对 code-ref(低15位帧偏移) 索引 typed 值做零/非零测试并跳转：bit15=0(正ref)判零跳转，bit15=1(负ref)判非零跳转。
 0xE0: ('B', 'usr4(%#04x)', None), # 读取 sub-op，从用户扩展组 4 函数表跳转执行。
 0xE2: ('', 'store_multi("%s")', None), # 读取多个帧指针相对局部引用 描述符；每个描述符按自身宽度写入一个弹栈值。
 0xE3: ('', 'load_multi("%s")', None), # 读取多个帧指针相对局部引用 描述符；依次按各自宽度取值并逐个压栈。

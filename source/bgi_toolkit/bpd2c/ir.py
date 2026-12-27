@@ -127,6 +127,7 @@ class Expression:
     value_type: ValueType = ValueType.UNKNOWN
     effects: Effect = Effect.PURE
     value_id: int | None = None
+    materialized_call: bool = False
 
     def __post_init__(self) -> None:
         if self.kind is not ExpressionKind.UNKNOWN:

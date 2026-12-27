@@ -3,15 +3,94 @@ from .localized_ui import ui_call, ui_widget, ui_slot, source_text
 from ..i18n import tr
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QDoubleSpinBox, QSpinBox, QWidget, QHBoxLayout, QSlider, QLabel
+from PyQt6.QtCore import QEvent, QObject, QPointF, Qt, pyqtSignal
+from PyQt6.QtGui import QWheelEvent
+from PyQt6.QtWidgets import (QAbstractScrollArea, QAbstractSpinBox, QApplication,
+    QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QSlider, QSpinBox, QWidget)
+
+_WHEEL_GUARD_PROPERTY = '_bgi_wheel_guard_installed'
+
+
+class WheelGuardFilter(QObject):
+    """Prevent accidental wheel value changes on form controls and scroll parent view."""
+
+    def eventFilter(self, watched, event):
+        if event.type() != QEvent.Type.Wheel or not isinstance(event, QWheelEvent):
+            return False
+        delta = event.angleDelta()
+        pixel_delta = event.pixelDelta()
+        want_vertical = (delta.y() != 0) or (pixel_delta.y() != 0)
+        want_horizontal = (delta.x() != 0) or (pixel_delta.x() != 0)
+        parent = watched.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QAbstractScrollArea):
+                vsb = parent.verticalScrollBar()
+                hsb = parent.horizontalScrollBar()
+                can_v = want_vertical and vsb is not None and vsb.maximum() > vsb.minimum()
+                can_h = want_horizontal and hsb is not None and hsb.maximum() > hsb.minimum()
+                if can_v or can_h:
+                    viewport = parent.viewport()
+                    mapped_pos = QPointF(watched.mapTo(viewport, event.position().toPoint()))
+                    forwarded = QWheelEvent(
+                        mapped_pos,
+                        event.globalPosition(),
+                        event.pixelDelta(),
+                        event.angleDelta(),
+                        event.buttons(),
+                        event.modifiers(),
+                        event.phase(),
+                        event.inverted(),
+                    )
+                    QApplication.sendEvent(viewport, forwarded)
+                    if forwarded.isAccepted():
+                        event.accept()
+                        return True
+            parent = parent.parentWidget()
+        event.ignore()
+        return True
+
+
+_shared_wheel_guard = None
+
+
+def _get_wheel_guard() -> WheelGuardFilter:
+    global _shared_wheel_guard
+    if _shared_wheel_guard is None:
+        _shared_wheel_guard = WheelGuardFilter()
+    return _shared_wheel_guard
+
+
+def _attach_wheel_filter(widget: QWidget) -> None:
+    if widget.property(_WHEEL_GUARD_PROPERTY):
+        return
+    widget.setProperty(_WHEEL_GUARD_PROPERTY, True)
+    widget.installEventFilter(_get_wheel_guard())
+
+
+def install_wheel_guards(root: QWidget) -> None:
+    """Install idempotent wheel-scroll guards on combos, spinboxes, and sliders."""
+    targets: list[QWidget] = []
+    if isinstance(root, (QComboBox, QAbstractSpinBox, QSlider)):
+        targets.append(root)
+    targets.extend(root.findChildren((QComboBox, QAbstractSpinBox, QSlider)))
+    for widget in targets:
+        if widget.focusPolicy() == Qt.FocusPolicy.WheelFocus:
+            widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        _attach_wheel_filter(widget)
+        if isinstance(widget, QAbstractSpinBox) or (isinstance(widget, QComboBox) and widget.isEditable()):
+            line_edit = widget.lineEdit()
+            if line_edit is not None:
+                if line_edit.focusPolicy() == Qt.FocusPolicy.WheelFocus:
+                    line_edit.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                _attach_wheel_filter(line_edit)
 
 
 def configure_spinboxes(root):
     for widget in root.findChildren((QSpinBox, QDoubleSpinBox)):
         widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        widget.setFixedHeight(36)
+        widget.setFixedHeight(34)
         widget.lineEdit().setStyleSheet('QLineEdit { background:transparent; border:none; border-radius:0; padding:0; min-height:0; }')
+    install_wheel_guards(root)
 
 
 def spinbox_stylesheet(dark):
@@ -61,6 +140,7 @@ class QualitySlider(QWidget):
         row.addWidget(self.label)
         ui_call(self, 'setToolTip', tr('自动：沿用 JSON 量化表，没有 JSON 时使用质量 90。1～100：数值越大画质越高、文件越大。'))
         self.slider.valueChanged.connect(self._changed)
+        install_wheel_guards(self.slider)
 
     def _changed(self, value):
         ui_call(self.label, 'setText', str(value) if value else tr('自动'))

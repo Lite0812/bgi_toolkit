@@ -1274,10 +1274,16 @@ def _negate_simplified_condition(condition: str) -> str:
         return "false" if constant else "true"
     conjunction = split_top_level_boolean(text, " && ")
     if conjunction:
-        return " || ".join(_negate_simplified_condition(simplify_condition(part)) for part in conjunction)
+        return _join_boolean(
+            [_negate_simplified_condition(simplify_condition(part)) for part in conjunction],
+            " || ",
+        )
     disjunction = split_top_level_boolean(text, " || ")
     if disjunction:
-        return " && ".join(_negate_simplified_condition(simplify_condition(part)) for part in disjunction)
+        return _join_boolean(
+            [_negate_simplified_condition(simplify_condition(part)) for part in disjunction],
+            " && ",
+        )
     if text.startswith("!") and not text.startswith("!="):
         return simplify_condition(text[1:])
 
@@ -1351,6 +1357,7 @@ class WhileRegion:
     body_nodes: list[Region]
     header_has_body: bool
     exit: int | None
+    break_on_fallthrough: bool = False
 
 
 @dataclass(slots=True)
@@ -1447,6 +1454,27 @@ class RegionBuilder:
                 return False
         return True
 
+    def _build_range_protecting_exit(
+        self,
+        body_start: int,
+        body_end: int,
+        exit_index: int | None,
+        disabled_loops: set[int],
+    ) -> list[Region]:
+        exit_control_ids: set[int] = set()
+        if exit_index is not None and exit_index < len(self.blocks):
+            exit_label = self.blocks[exit_index].label
+            for index in range(body_start, body_end):
+                control = self._last_control(index)
+                if control is not None and control.target == exit_label:
+                    exit_control_ids.add(id(control))
+        newly_protected = exit_control_ids.difference(self.protected_controls)
+        self.protected_controls.update(newly_protected)
+        try:
+            return self.build_range(body_start, body_end, disabled_loops)
+        finally:
+            self.protected_controls.difference_update(newly_protected)
+
     def _try_do_while(self, start: int, end: int, disabled_loops: set[int]) -> tuple[DoWhileRegion, int] | None:
         if start in disabled_loops:
             return None
@@ -1460,7 +1488,7 @@ class RegionBuilder:
                 or not control.condition
             ):
                 continue
-            if latch + 1 >= end:
+            if latch + 1 >= len(self.blocks):
                 continue
             natural_loop = self.cfg.natural_loop_for_header(start)
             if natural_loop != set(range(start, latch + 1)):
@@ -1468,7 +1496,12 @@ class RegionBuilder:
             if not self._single_entry_range(start, latch + 1, start):
                 continue
             self.suppressed.add(id(control))
-            body = self.build_range(start, latch + 1, disabled_loops | {start})
+            body = self._build_range_protecting_exit(
+                start,
+                latch + 1,
+                latch + 1,
+                disabled_loops | {start},
+            )
             return DoWhileRegion(start, latch, control.condition, body, latch + 1), latch + 1
         return None
 
@@ -1521,26 +1554,21 @@ class RegionBuilder:
             and latch_control.target == self.blocks[start].label
         ):
             self.suppressed.add(id(latch_control))
-        loop_exit = loop_end if loop_end < end and loop_end in exits else None
-        exit_control_ids: set[int] = set()
-        if loop_exit is not None:
-            exit_label = self.blocks[loop_exit].label
-            for index in natural_loop:
-                control = self._last_control(index)
-                if control is not None and control.target == exit_label:
-                    exit_control_ids.add(id(control))
-        newly_protected = exit_control_ids.difference(self.protected_controls)
-        self.protected_controls.update(newly_protected)
-        try:
-            body = self.build_range(start, loop_end, disabled_loops | {start})
-        finally:
-            self.protected_controls.difference_update(newly_protected)
+        loop_exit = loop_end if loop_end < len(self.blocks) and loop_end in exits else None
+        break_on_fallthrough = loop_end in self.cfg.successors[latch]
+        body = self._build_range_protecting_exit(
+            start,
+            loop_end,
+            loop_exit,
+            disabled_loops | {start},
+        )
         return WhileRegion(
             start,
             "true",
             body,
             False,
             loop_exit,
+            break_on_fallthrough=break_on_fallthrough,
         ), loop_end
 
     def _try_while(self, start: int, end: int, disabled_loops: set[int]) -> tuple[WhileRegion, int] | None:
@@ -1567,16 +1595,28 @@ class RegionBuilder:
                 and self._single_entry_range(start, loop_end, start)
                 and all(self.cfg.dominates(start, index) for index in natural_loop)
             ):
-                self.suppressed.add(id(control))
                 latch = loop_end - 1
                 latch_control = self._last_control(latch)
+                if (
+                    latch_control is not None
+                    and latch_control.kind == "branch"
+                    and latch_control.target == self.blocks[start].label
+                ):
+                    return None
+                self.suppressed.add(id(control))
                 if (
                     latch_control is not None
                     and latch_control.kind == "jump"
                     and latch_control.target == self.blocks[start].label
                 ):
                     self.suppressed.add(id(latch_control))
-                body = self.build_range(start + 1, loop_end, disabled_loops | {start})
+                break_on_fallthrough = loop_end in self.cfg.successors[latch]
+                body = self._build_range_protecting_exit(
+                    start + 1,
+                    loop_end,
+                    loop_end,
+                    disabled_loops | {start},
+                )
                 header_has_body = any(
                     id(statement) not in self.suppressed and statement.kind != "state"
                     for statement in self.blocks[start].statements
@@ -1587,6 +1627,7 @@ class RegionBuilder:
                     body,
                     header_has_body,
                     loop_end,
+                    break_on_fallthrough=break_on_fallthrough,
                 ), loop_end
             return None
         exit_index = self.index_by_label.get(control.target)
@@ -1601,7 +1642,12 @@ class RegionBuilder:
             return None
 
         self.suppressed.update({id(control), id(latch_control)})
-        body = self.build_range(start + 1, exit_index, disabled_loops | {start})
+        body = self._build_range_protecting_exit(
+            start + 1,
+            exit_index,
+            exit_index,
+            disabled_loops | {start},
+        )
         header_has_body = any(
             id(statement) not in self.suppressed and statement.kind != "state"
             for statement in self.blocks[start].statements
@@ -2821,7 +2867,7 @@ class StructuredEmitter:
                                 continue
                             type_id = (index_ref >> 14) & 3
                             address = (
-                                f"&local_{base_ref & 0x3FFF:04x} + "
+                                f"&local_{base_ref & 0xFFFF:04x} + "
                                 f"local_{index_ref & 0x3FFF:04x} * {arguments[2]}"
                             )
                         else:
@@ -4065,11 +4111,14 @@ class StructuredEmitter:
                         if call_name != "load_indirect_indexed" or len(arguments) != 3:
                             continue
                         try:
-                            references = (int(arguments[0], 0), int(arguments[1], 0))
+                            base_ref = int(arguments[0], 0)
+                            index_ref = int(arguments[1], 0)
                         except ValueError:
                             continue
-                        for reference in references:
-                            name = f"local_{reference & 0x3FFF:04x}"
+                        for name in (
+                            f"local_{base_ref & 0xFFFF:04x}",
+                            f"local_{index_ref & 0x3FFF:04x}",
+                        ):
                             if name not in ordered:
                                 ordered.append(name)
                 if statement.condition:
@@ -5220,7 +5269,7 @@ class StructuredEmitter:
             except ValueError:
                 return None
             type_id = (index_ref >> 14) & 3
-            base = f"local_{base_ref & 0x3FFF:04x}"
+            base = f"local_{base_ref & 0xFFFF:04x}"
             index = f"local_{index_ref & 0x3FFF:04x}"
             address = f"&{base} + {index} * {arguments[2]}"
             access = self._local_array_index(address, type_id)
@@ -6631,6 +6680,8 @@ class StructuredEmitter:
                     exit_condition = negate_condition(self._render_condition(node.condition))
                     lines.append(f"{prefix}    if ({exit_condition}) break;")
                     lines.extend(self._emit_nodes(node.body_nodes, indent + 1))
+                    if node.break_on_fallthrough:
+                        lines.append(f"{prefix}    break;")
                     lines.append(f"{prefix}}}")
                 else:
                     header_label = self.blocks[node.header].label
@@ -6639,6 +6690,8 @@ class StructuredEmitter:
                         lines.append(f"{prefix}{header_label}:")
                     lines.append(f"{prefix}while ({self._render_condition(node.condition)}) {{")
                     lines.extend(self._emit_nodes(node.body_nodes, indent + 1))
+                    if node.break_on_fallthrough:
+                        lines.append(f"{prefix}    break;")
                     lines.append(f"{prefix}}}")
                 continue
             if isinstance(node, DisabledRegion):

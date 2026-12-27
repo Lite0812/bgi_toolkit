@@ -190,8 +190,8 @@ SWAPPED_COMPARE_OPS = {
     ">=": "<=",
 }
 
-# _SelectEx is a legacy script helper, rather than an engine display name.
-SELECT_SETUP_CALLEES = {"_SelectEx", "f_170"}
+# _Select / _SelectEx are legacy script helpers, rather than engine display names.
+SELECT_SETUP_CALLEES = {"_Select", "_SelectEx", "f_170"}
 
 BOOLEAN_RESULT_BINARY_OPS = {"==", "!=", "<", "<=", ">", ">=", "&&", "||"}
 COMPARE_BINARY_OPS = {"==", "!=", "<", "<=", ">", ">="}
@@ -776,7 +776,7 @@ def match_select_setup_sources(statements: list[object], index: int) -> tuple[in
         if not isinstance(select_stmt, ExprStmt) or not isinstance(select_stmt.value, CallExpr):
             return None
         select_call = select_stmt.value
-        if (call_opcode(select_call) or select_call.callee) not in SELECT_SETUP_CALLEES or len(select_call.args) != 3:
+        if (call_opcode(select_call) or select_call.callee) not in SELECT_SETUP_CALLEES or len(select_call.args) not in {2, 3}:
             return None
 
         option_count = evaluate_int_constant(select_call.args[0])
@@ -784,11 +784,12 @@ def match_select_setup_sources(statements: list[object], index: int) -> tuple[in
             return None
 
         outline: StringLiteral | None = None
-        outline_value = select_call.args[2]
-        if isinstance(outline_value, StringLiteral):
-            outline = outline_value if outline_value.value else None
-        elif evaluate_int_constant(outline_value) != 0:
-            return None
+        if len(select_call.args) == 3:
+            outline_value = select_call.args[2]
+            if isinstance(outline_value, StringLiteral):
+                outline = outline_value if outline_value.value else None
+            elif evaluate_int_constant(outline_value) != 0:
+                return None
 
         select_buffer = select_call.args[1]
         if not isinstance(select_buffer, AddressOf) or not isinstance(select_buffer.target, LocalVar) or select_buffer.target.offset != 0:

@@ -21,7 +21,7 @@ from .anmdef import AnmdefToolWidget
 from .assets import AssetToolWidget, BmToolWindow
 from .layouts import normalize_forms, install_segmented_modes, scroll_tab_contents, update_localized_geometry
 from .comboboxes import apply_combo_theme, combo_stylesheet
-from .controls import configure_spinboxes, spinbox_stylesheet
+from .controls import configure_spinboxes, install_wheel_guards, spinbox_stylesheet
 from .scripts import ScriptToolWindow
 from .bpd import BpdToolWindow
 from .ui_common import THEMES, _SYMBOL_PATTERN, _sanitize_widget_text
@@ -85,7 +85,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         ui_call(self, 'setWindowTitle', 'BGI Toolkit'); self.setObjectName('ToolkitWindow')
-        self.resize(1080, 760); self.setMinimumSize(960, 680); self.setAcceptDrops(True)
+        self.resize(1140, 820); self.setMinimumSize(960, 680); self.setAcceptDrops(True)
         self.settings = QSettings(str(self._settings_path()), QSettings.Format.IniFormat)
         self.language_preference, self.ui_language = configure_language(self.settings)
         ensure_fonts()
@@ -101,6 +101,7 @@ class MainWindow(QMainWindow):
         self.tool_windows = (self.asdis_window, self.bsd_window, self.bpd_window, self.gdb_widget,
             self.anmdef_widget, self.image_widget, self.archive_widget, self.bm_window, self.bp_window, self.database_widget, self.audio_widget, self.sdc_widget, self.dsc_widget, self.bsi_widget)
         self._build_shell(); self._embed_tools()
+        install_wheel_guards(self)
         self.tool_tabs.currentChanged.connect(self._select_tool); self.tool_tabs.setCurrentIndex(0)
         theme = self.settings.value('ui/theme', '跟随系统', str)
         theme = {'现代浅色':'明亮','现代深色':'深色','赛博朋克':'深色'}.get(theme,theme)
@@ -155,15 +156,15 @@ class MainWindow(QMainWindow):
         side.addWidget(language_box)
         footer = ui_widget(QLabel, 'BGI / Ethornell'); footer.setObjectName('SidebarFooter'); side.addWidget(footer); row.addWidget(sidebar)
         workspace = QWidget(); workspace.setObjectName('Workspace')
-        column = QVBoxLayout(workspace); column.setContentsMargins(24,18,24,16); column.setSpacing(14)
-        header = QHBoxLayout(); titles = QVBoxLayout(); titles.setSpacing(4)
+        column = QVBoxLayout(workspace); column.setContentsMargins(20,14,20,12); column.setSpacing(10)
+        header = QHBoxLayout(); titles = QVBoxLayout(); titles.setSpacing(2)
         self.category_label, self.page_title, self.page_description = ui_widget(QLabel), ui_widget(QLabel), ui_widget(QLabel)
         for widget, name in [(self.category_label,'PageCategory'), (self.page_title,'PageTitle'), (self.page_description,'PageDescription')]:
             widget.setObjectName(name); widget.setWordWrap(True); titles.addWidget(widget)
         header.addLayout(titles, 1); settings = QVBoxLayout(); settings.setSpacing(8)
         self.theme_combo = QComboBox()
         for name in THEMES: ui_call(self.theme_combo, 'addItem', tr(name), name)
-        self.theme_combo.setFixedWidth(122); settings.addWidget(self.theme_combo)
+        self.theme_combo.setMinimumWidth(128); settings.addWidget(self.theme_combo)
         self.show_logs = ui_widget(QCheckBox, tr('显示运行日志')); self.show_logs.setChecked(True); settings.addWidget(self.show_logs)
         header.addLayout(settings); column.addLayout(header)
         self.workspace_splitter = QSplitter(Qt.Orientation.Vertical); self.workspace_splitter.setHandleWidth(7)
@@ -177,7 +178,7 @@ class MainWindow(QMainWindow):
         self.expand_log.toggled.connect(self._expand_log); toolbar.addWidget(self.expand_log)
         save = ui_widget(QPushButton, tr('导出日志')); save.clicked.connect(self._save_log); toolbar.addWidget(save); logs.addLayout(toolbar)
         self.log_stack = QStackedWidget(); logs.addWidget(self.log_stack,1); self.workspace_splitter.addWidget(self.log_panel)
-        self.workspace_splitter.setSizes([340,290]); self.workspace_splitter.setCollapsible(0,False)
+        self.workspace_splitter.setSizes([510,175]); self.workspace_splitter.setStretchFactor(0,3); self.workspace_splitter.setStretchFactor(1,1); self.workspace_splitter.setCollapsible(0,False)
         column.addWidget(self.workspace_splitter,1); self.show_logs.toggled.connect(self._set_logs_visible); row.addWidget(workspace,1)
 
     def _embed_tools(self):
@@ -222,7 +223,7 @@ class MainWindow(QMainWindow):
         if expanded: self._last_splitter_sizes = self.workspace_splitter.sizes()
         self.tool_stack.setVisible(not expanded)
         ui_call(self.expand_log, 'setText', tr('还原表单') if expanded else tr('展开日志'))
-        if not expanded: self.workspace_splitter.setSizes(getattr(self,'_last_splitter_sizes',[340,290]))
+        if not expanded: self.workspace_splitter.setSizes(getattr(self,'_last_splitter_sizes',[510,175]))
 
     def _select_tool(self,index):
         self.tool_stack.setCurrentIndex(index); self.log_stack.setCurrentIndex(index); self.log_actions.setCurrentIndex(index)
@@ -268,6 +269,7 @@ class MainWindow(QMainWindow):
         configure_spinboxes(self)
         for combo in self.findChildren(QComboBox):
             apply_combo_theme(combo, palette, dark)
+        install_wheel_guards(self)
 
         self.settings.setValue('ui/theme',name); self.settings.sync()
 
@@ -289,11 +291,12 @@ class MainWindow(QMainWindow):
         QPushButton#ToolNavigationButton:checked {{ background:{active}; color:{accent}; font-weight:600; }}
         QLabel#SidebarFooter {{ color:{muted}; padding:6px 24px; font-size:8.5pt; }}
         QLabel#PageCategory {{ color:{muted}; font-size:9pt; }}
-        QLabel#PageTitle {{ font-size:19pt; font-weight:600; }}
+        QLabel#PageTitle {{ font-size:16pt; font-weight:600; }}
         QLabel#PageDescription, QLabel#TipLabel {{ color:{muted}; }}
         QStackedWidget#ToolStack {{ background:{panel}; border:1px solid {border}; border-radius:10px; }}
         QScrollArea#ToolPageScrollArea {{ background:{panel}; border:none; }}
         QWidget#ToolPageViewport, QWidget#ToolPageSurface {{ background:{panel}; }}
+        QFrame#ToolFooter {{ background:{panel}; border-top:1px solid {border}; }}
         QFrame#CardFrame {{ background:transparent; border:none; }}
         QGroupBox {{ background:{panel}; border:1px solid {border}; border-radius:8px; }}
         QGroupBox {{ margin-top:12px; padding:12px 8px 8px; }}

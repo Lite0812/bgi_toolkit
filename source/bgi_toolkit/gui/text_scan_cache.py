@@ -9,7 +9,7 @@ import tempfile
 
 from PyQt6.QtCore import QStandardPaths
 
-CACHE_VERSION = 3  # Compiler metadata must not shift real call parameters.
+CACHE_VERSION = 4  # Refresh cached scans for inline selection option buffers.
 
 
 def _cache_path(key):

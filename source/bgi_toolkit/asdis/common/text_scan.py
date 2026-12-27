@@ -65,6 +65,10 @@ def merge_scan_groups(merged, groups, source):
         if previous is None:
             merged[group["function"]] = group
             continue
+        if not previous["arguments"] and group["arguments"]:
+            previous["source"] = source
+        previous["standard"] = previous.get("standard", False) or group.get("standard", False)
+        previous["enabled"] = previous.get("enabled", False) or group.get("enabled", False)
         previous["calls"] += group["calls"]
         previous["versions"] = list(dict.fromkeys(previous.get("versions", []) + group.get("versions", [])))
         rows = {row["position"]: row for row in previous["arguments"]}
@@ -72,7 +76,10 @@ def merge_scan_groups(merged, groups, source):
             old = rows.get(row["position"])
             if old is None:
                 previous["arguments"].append(row)
+                rows[row["position"]] = row
             else:
+                if not old.get("label") and row.get("label"):
+                    old["label"] = row["label"]
                 if old["auto_role"] != row["auto_role"]:
                     old["uncertain"] = True
                 old["samples"] = list(dict.fromkeys(old["samples"] + row["samples"]))[:3]

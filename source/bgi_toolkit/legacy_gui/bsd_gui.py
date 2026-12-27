@@ -613,12 +613,11 @@ class MainWindow(QMainWindow):
         self.format_combo = QComboBox()
         ui_call(self.format_combo, 'addItems', ['c', 'rpy'])
         self.format_combo.setCurrentText("c")
-        self.format_combo.setFixedWidth(80)
+        self.format_combo.setMinimumWidth(96)
         self.single_format_combo = self.format_combo
         self.batch_format_combo = self.format_combo
         mode_row.addWidget(self.format_combo)
         mode_row.addWidget(self._tip_label(tr("c 保持现有 C-like 输出；rpy 输出 Ren'Py 风格脚本文本。")), 1)
-        mode_row.addStretch()
         task_layout.addLayout(mode_row)
 
         self.input_edit = self._create_path_selector(
@@ -775,6 +774,7 @@ class MainWindow(QMainWindow):
             vertical_header.setDefaultSectionSize(36)
             vertical_header.setMinimumSectionSize(36)
         self.replacement_table.setAlternatingRowColors(True)
+        self.replacement_table.setMinimumHeight(180)
         self.replacement_table.setStyleSheet("QTableWidget QLineEdit { padding: 4px; margin: 0px; min-height: 0px; }")
         self.replacement_table.setColumnWidth(0, 60)
         self.replacement_table.setColumnWidth(1, 220)
@@ -809,8 +809,7 @@ class MainWindow(QMainWindow):
         button_row.addStretch()
 
         card_layout.addLayout(button_row)
-        layout.addWidget(card)
-        layout.addStretch()
+        layout.addWidget(card, 1)
         return page
 
     def _default_replacement_rows(self) -> list[dict[str, str | bool]]:

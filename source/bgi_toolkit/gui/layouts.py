@@ -1,5 +1,6 @@
 """Reflow existing option widgets into a consistent desktop form layout."""
 from .localized_ui import ui_call, ui_widget, ui_slot, source_text
+from .comboboxes import sync_combo_width
 from ..i18n import LocalizedText, get_language, tr
 from PyQt6.QtCore import QEvent, QObject, QTimer, Qt
 from PyQt6.QtWidgets import (QAbstractButton, QBoxLayout, QComboBox, QFormLayout,
@@ -21,12 +22,12 @@ def arrange_action_buttons(layout, widgets):
             layout.addWidget(widget)
     for widget in primary:
         layout.addWidget(widget)
-    layout.setContentsMargins(0, 6, 0, 0)
+    layout.setContentsMargins(0, 4, 0, 0)
     layout.setSpacing(8)
     for widget in widgets:
         minimum = 120 if widget in primary else 80
         widget.setFixedWidth(max(minimum, widget.fontMetrics().horizontalAdvance(widget.text()) + 32))
-        widget.setFixedHeight(36)
+        widget.setFixedHeight(34)
         widget.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
 
@@ -48,7 +49,7 @@ class FormGrid(QGridLayout):
         super().__init__()
         self.setContentsMargins(0, 0, 0, 0)
         self.setHorizontalSpacing(12)
-        self.setVerticalSpacing(12)
+        self.setVerticalSpacing(10)
         self.setColumnMinimumWidth(0, LABEL_WIDTH)
         self.setColumnStretch(1, 1)
         self._next_row = 0
@@ -98,8 +99,74 @@ def _normalized_tab_title(text):
     return text.replace(tr('提取（Extract）'), tr('提取')).replace(tr('构建（Build）'), tr('构建'))
 
 
+def _row_has_primary_button(layout) -> bool:
+    if not isinstance(layout, QHBoxLayout):
+        return False
+    for index in range(layout.count()):
+        widget = layout.itemAt(index).widget()
+        if widget is not None and widget.objectName() == 'PrimaryButton':
+            return True
+    return False
+
+
+def _take_primary_action_row(layout):
+    """Detach and return the direct QHBoxLayout row containing a PrimaryButton."""
+    if layout is None:
+        return None
+    for index in range(layout.count() - 1, -1, -1):
+        child = layout.itemAt(index).layout()
+        if _row_has_primary_button(child):
+            item = layout.takeAt(index)
+            row = item.layout()
+            row.setContentsMargins(0, 0, 0, 0)
+            return row
+    # Fall back to a single CardFrame directly inside the page layout.
+    for index in range(layout.count()):
+        widget = layout.itemAt(index).widget()
+        if isinstance(widget, QFrame) and widget.objectName() == 'CardFrame' and widget.layout() is not None:
+            found = _take_primary_action_row(widget.layout())
+            if found is not None:
+                return found
+    return None
+
+
+def _build_footer_frame(inner, *, height: int | None = None) -> QFrame:
+    footer = QFrame()
+    footer.setObjectName('ToolFooter')
+    footer_layout = QVBoxLayout(footer)
+    footer_layout.setContentsMargins(16, 10, 16, 12)
+    footer_layout.setSpacing(0)
+    if isinstance(inner, QWidget):
+        if height is not None:
+            inner.setFixedHeight(height)
+        footer_layout.addWidget(inner)
+    else:
+        footer_layout.addLayout(inner)
+    return footer
+
+
+def _find_action_mode_stack(page: QWidget):
+    """Return the mode QStackedWidget whose every page owns a primary action row."""
+    for stack in page.findChildren(QStackedWidget):
+        if stack.objectName() == 'qt_tabwidget_stackedwidget' or stack.count() < 2:
+            continue
+        has_all = True
+        for i in range(stack.count()):
+            sub = stack.widget(i)
+            sub_layout = sub.layout()
+            if sub_layout is None or not any(
+                _row_has_primary_button(sub_layout.itemAt(j).layout())
+                for j in range(sub_layout.count())
+            ):
+                has_all = False
+                break
+        if has_all:
+            return stack
+    return None
+
+
 def scroll_tab_contents(tabs):
-    """Scroll each page's contents while keeping the tab bar in place."""
+    """Scroll each page's contents while keeping the tab bar and primary footer pinned."""
     for index in range(tabs.count()):
         page = tabs.widget(index)
         layout = page.layout()
@@ -107,6 +174,29 @@ def scroll_tab_contents(tabs):
             continue
         if any(isinstance(layout.itemAt(i).widget(), QScrollArea) for i in range(layout.count())):
             continue
+        footer = None
+        mode_stack = _find_action_mode_stack(page)
+        if mode_stack is not None:
+            footer_stack = QStackedWidget()
+            footer_stack.setObjectName('ToolFooterStack')
+            for i in range(mode_stack.count()):
+                row = _take_primary_action_row(mode_stack.widget(i).layout())
+                holder = QWidget()
+                holder_layout = QVBoxLayout(holder)
+                holder_layout.setContentsMargins(0, 0, 0, 0)
+                holder_layout.setSpacing(0)
+                if row is not None:
+                    holder_layout.addLayout(row)
+                footer_stack.addWidget(holder)
+            footer_stack.setCurrentIndex(mode_stack.currentIndex())
+            mode_stack.currentChanged.connect(footer_stack.setCurrentIndex)
+            if hasattr(mode_stack, '_form_sizer'):
+                mode_stack._form_sizer.schedule()
+            footer = _build_footer_frame(footer_stack, height=34)
+        else:
+            row = _take_primary_action_row(layout)
+            if row is not None:
+                footer = _build_footer_frame(row)
         # Keep the original page object: mapping actions and BM controls use its
         # identity to determine the active operation. Only move its layout.
         content = QWidget()
@@ -121,7 +211,9 @@ def scroll_tab_contents(tabs):
         outer = QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        outer.addWidget(scroll)
+        outer.addWidget(scroll, 1)
+        if footer is not None:
+            outer.addWidget(footer, 0)
 
 
 def update_localized_geometry(root):
@@ -136,6 +228,8 @@ def update_localized_geometry(root):
         buttons = frame.findChildren(QPushButton, 'SegmentItem')
         width = sum(max(112, button.fontMetrics().horizontalAdvance(button.text()) + 24) for button in buttons)
         frame.setFixedWidth(max(128*len(buttons), width + 6 + 2*max(0, len(buttons)-1)))
+    for combo in root.findChildren(QComboBox):
+        sync_combo_width(combo)
 
 
 
@@ -149,13 +243,13 @@ def normalize_forms(root):
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(8)
         elif isinstance(layout, QVBoxLayout):
-            layout.setSpacing(12)
+            layout.setSpacing(10)
             if widget.objectName() == 'CardFrame':
-                layout.setContentsMargins(16, 16, 16, 16)
+                layout.setContentsMargins(16, 12, 16, 12)
             elif widget.objectName() in ('ToolPageSurface', 'ToolFormBody', 'ToolFooter'):
                 pass
             elif isinstance(widget.parentWidget(), QStackedWidget) and widget.parentWidget().objectName() == 'qt_tabwidget_stackedwidget' and not widget.findChildren(QFrame, 'CardFrame'):
-                layout.setContentsMargins(16, 16, 16, 16)
+                layout.setContentsMargins(16, 12, 16, 12)
             else:
                 layout.setContentsMargins(0, 0, 0, 0)
         if isinstance(widget, QStackedWidget) and widget.objectName() != 'qt_tabwidget_stackedwidget' and not hasattr(widget, '_form_sizer'):
@@ -173,19 +267,26 @@ def normalize_forms(root):
                 title = title.transformed(_normalized_tab_title) if isinstance(title, LocalizedText) else _normalized_tab_title(title)
                 ui_call(widget, 'setTabText', index, title)
         if isinstance(widget, QLabel):
-            if widget.text().strip() in (tr('提取 (Extract)'), tr('构建 (Build)'), tr('BP 提取 (Extract)'), tr('BP 构建 (Build)')):
+            text = widget.text().strip()
+            if text in (tr('提取 (Extract)'), tr('构建 (Build)'), tr('BP 提取 (Extract)'), tr('BP 构建 (Build)')):
                 widget.hide()
+            elif text == tr('反编译'):
+                parent = widget.parentWidget()
+                if isinstance(parent, QFrame) and parent.objectName() == 'CardFrame' and parent.layout() is not None:
+                    first = next((parent.layout().itemAt(i).widget() for i in range(parent.layout().count()) if parent.layout().itemAt(i).widget() is not None), None)
+                    if first is widget:
+                        widget.hide()
             if widget.objectName() == 'TipLabel':
                 widget.setWordWrap(True)
         elif isinstance(widget, QPushButton):
-            widget.setMinimumHeight(36)
-            widget.setMaximumHeight(36)
+            widget.setMinimumHeight(34)
+            widget.setMaximumHeight(34)
             widget.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             # Previously fixed browse buttons could cut off long captions.
             if widget.maximumWidth() < widget.fontMetrics().horizontalAdvance(widget.text()) + 28:
                 widget.setFixedWidth(widget.fontMetrics().horizontalAdvance(widget.text()) + 28)
         elif isinstance(widget, (QLineEdit, QComboBox)):
-            widget.setMinimumHeight(36)
+            widget.setMinimumHeight(34)
 
     seen = set()
     def walk(layout):
@@ -208,19 +309,56 @@ def normalize_forms(root):
                 form_label(widgets[0])
                 layout.setContentsMargins(0, 0, 0, 0)
                 layout.setSpacing(12)
-            # Put the encoding/version parameters on the same label/field grid
-            # as the paths instead of distributing them across the whole row.
+            # Keep 2-control encoding/version pairs on one compact horizontal row;
+            # for 3-control rows, pair the first two and put the third on the next row.
             if (not widgets and 2 <= len(nested) <= 3
                     and all(isinstance(child, QHBoxLayout) and any(isinstance(child.itemAt(j).widget(), QComboBox) for j in range(child.count())) for child in nested)):
+                def _compact_pair_row(first_row, second_row):
+                    pair = QHBoxLayout()
+                    pair.setContentsMargins(0, 0, 0, 0)
+                    pair.setSpacing(20)
+                    # Strip trailing stretch items inside child rows so spacing stays tight.
+                    for child in (first_row, second_row):
+                        for k in range(child.count() - 1, -1, -1):
+                            if child.itemAt(k).spacerItem() is not None:
+                                child.takeAt(k)
+                    first_lbl = next((first_row.itemAt(j).widget() for j in range(first_row.count()) if isinstance(first_row.itemAt(j).widget(), QLabel)), None)
+                    if first_lbl is not None:
+                        form_label(first_lbl)
+                    first_row.setContentsMargins(0, 0, 0, 0)
+                    first_row.setSpacing(12)
+                    second_lbl = next((second_row.itemAt(j).widget() for j in range(second_row.count()) if isinstance(second_row.itemAt(j).widget(), QLabel)), None)
+                    if second_lbl is not None:
+                        second_lbl.setObjectName('')
+                        second_lbl.setMinimumWidth(0)
+                        second_lbl.setMaximumWidth(16777215)
+                        second_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                    second_row.setContentsMargins(0, 0, 0, 0)
+                    second_row.setSpacing(8)
+                    pair.addLayout(first_row)
+                    pair.addLayout(second_row)
+                    pair.addStretch(1)
+                    return pair
+
                 owner = layout.parent()
                 if isinstance(owner, QBoxLayout):
                     position = next(i for i in range(owner.count()) if owner.itemAt(i).layout() is layout)
                     wrapper = QWidget(); wrapper.setObjectName('FormBlock')
-                    column = QVBoxLayout(wrapper); column.setContentsMargins(0, 0, 0, 0); column.setSpacing(12)
+                    column = QVBoxLayout(wrapper); column.setContentsMargins(0, 0, 0, 0); column.setSpacing(10)
+                    children = []
                     while layout.count():
                         item = layout.takeAt(0)
                         if item.layout():
-                            column.addLayout(item.layout())
+                            children.append(item.layout())
+                    column.addLayout(_compact_pair_row(children[0], children[1]))
+                    if len(children) == 3:
+                        third = children[2]
+                        third_lbl = next((third.itemAt(j).widget() for j in range(third.count()) if isinstance(third.itemAt(j).widget(), QLabel)), None)
+                        if third_lbl is not None:
+                            form_label(third_lbl)
+                        third.setContentsMargins(0, 0, 0, 0)
+                        third.setSpacing(12)
+                        column.addLayout(third)
                     owner.takeAt(position); owner.insertWidget(position, wrapper)
                     root.__dict__.setdefault('_retired_form_rows', []).append(layout)
         if not isinstance(layout, QVBoxLayout):
@@ -333,8 +471,8 @@ def rebuild_bm(window):
     hint = ui_widget(QLabel, tr('数量为 0 时自动选择；文件并行数量为 1 时关闭文件并行。'))
     hint.setWordWrap(True); hint.setObjectName('TipLabel'); ui_call(form, 'addRow', '', hint)
     ui_call(form, 'addRow', tr('性能测试'), row(window.benchmark_btn))
-    footer = QWidget(); footer.setObjectName('ToolFooter')
-    footer_layout = QVBoxLayout(footer); footer_layout.setContentsMargins(16, 0, 16, 16); footer_layout.setSpacing(12)
+    footer = QFrame(); footer.setObjectName('ToolFooter')
+    footer_layout = QVBoxLayout(footer); footer_layout.setContentsMargins(16, 10, 16, 12); footer_layout.setSpacing(8)
     status = QHBoxLayout(); status.setContentsMargins(0, 0, 0, 0)
     status.addWidget(window.status_label); status.addWidget(window.progress_bar, 1)
     footer_layout.addLayout(status)
