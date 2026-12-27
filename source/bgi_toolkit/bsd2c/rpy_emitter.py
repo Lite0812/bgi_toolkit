@@ -330,7 +330,7 @@ class RpyEmitter:
         }
         if self.project_context is not None:
             for import_name in module.metadata.imports:
-                imported_script = self._lookup_unique_project_script(derive_script_name(import_name))
+                imported_script = self._lookup_unique_project_script(derive_script_name(import_name).removesuffix("._bs"))
                 if imported_script is None:
                     continue
                 self.user_function_names.update(
@@ -478,6 +478,7 @@ class RpyEmitter:
                 index = next_index
 
             preserved_labels = {top_label}
+            preserved_labels.update(label_map[label] for label in collect_non_cfg_label_refs(function) if label in label_map)
             preserved_labels.update(self._collect_cross_file_referenced_labels(function))
             return "\n".join(self._remove_unreferenced_internal_labels(lines, preserved_labels))
         finally:
@@ -537,7 +538,7 @@ class RpyEmitter:
             seen.add(current_index)
             block = function.blocks[current_index]
             terminator = block.terminator
-            if block.body or not isinstance(terminator, BranchStmt) or not terminator.jump_if_false:
+            if block.body or not isinstance(terminator, BranchStmt) or terminator.jump_if_false:
                 break
 
             registered_name = self._registered_label_dispatch_name(terminator.condition)
@@ -674,6 +675,10 @@ class RpyEmitter:
             pruned.append(line)
         return pruned
 
+    def _store_menu_choice(self, index: int) -> str:
+        callee = load_builtin_resolver().display_name("f_0e0", like="f_")
+        return self._render_bgi_statement(callee, (IntLiteral(0), IntLiteral(index)))
+
     def _emit_inline_select_menu(
         self,
         block: BasicBlock,
@@ -693,9 +698,9 @@ class RpyEmitter:
         for stmt in block.body[setup.next_stmt_index :]:
             common_lines.extend(self._emit_stmt(stmt, label_map))
 
-        for option_text, target_label in zip(setup.options, inline_menu.choice_targets, strict=False):
+        for index, (option_text, target_label) in enumerate(zip(setup.options, inline_menu.choice_targets, strict=True)):
             lines.append(f"    {self._render_string(option_text)}:")
-            choice_lines = list(common_lines)
+            choice_lines = [self._store_menu_choice(index), *common_lines]
             choice_lines.append(f"jump {self._map_internal_label(target_label, label_map)}")
             lines.extend(self._indent_lines(choice_lines, 2))
 
@@ -773,10 +778,10 @@ class RpyEmitter:
         if block.terminator is not None:
             common_lines.extend(self._emit_stmt(block.terminator, label_map))
 
-        for option_text in setup.options:
+        for index, option_text in enumerate(setup.options):
             lines.append(f"    {self._render_string(option_text)}:")
-            choice_lines = common_lines or ["pass"]
-            lines.extend(self._indent_lines(choice_lines, 2))
+            lines.append(f"        {self._store_menu_choice(index)}")
+        lines.extend(common_lines)
 
         return lines
 
@@ -910,9 +915,9 @@ class RpyEmitter:
         if helper_info.setup.outline is not None:
             lines.append(f"    {self._render_string(helper_info.setup.outline)}")
 
-        for option_text, target_label in zip(helper_info.setup.options, caller_match.choice_target_labels, strict=False):
+        for index, (option_text, target_label) in enumerate(zip(helper_info.setup.options, caller_match.choice_target_labels, strict=True)):
             lines.append(f"    {self._render_string(option_text)}:")
-            choice_lines: list[str] = []
+            choice_lines = [self._store_menu_choice(index)]
             for stmt in block.body[helper_info.setup.next_stmt_index :]:
                 choice_lines.extend(self._emit_stmt(stmt, label_map))
             choice_lines.append(f"jump {self._sanitize_label(target_label)}")
@@ -986,6 +991,12 @@ class RpyEmitter:
                 if setup is None or not setup.options:
                     continue
                 if block.terminator is not None and not isinstance(block.terminator, ReturnStmt):
+                    continue
+                # Replacing a call by a jump is only safe when entering the
+                # helper at its menu. Earlier returns must resume the caller.
+                bootstrap = self._match_bgi_label_registration_bootstrap(function)
+                entry = bootstrap.entry_label if bootstrap else function.blocks[0].label
+                if block.label != entry:
                     continue
                 helper_info = CrossFileSelectHelperInfo(function.name, block_index, setup)
                 self._helper_info_cache[script_name] = helper_info
@@ -1239,6 +1250,8 @@ class RpyEmitter:
         if isinstance(stmt, RegisteredScriptJumpStmt):
             target_label = self._lookup_registered_script_jump_label(stmt)
             if target_label is not None:
+                if load_builtin_resolver().resolve(stmt.callee) in {"f_0d0", "f_0f3"}:
+                    return [f"jump {target_label}"]
                 callee = CALL_NAME_ALIASES.get(stmt.callee, stmt.callee)
                 return [self._render_bgi_statement(callee, (StringLiteral(target_label),))]
             return self._render_registered_script_jump_fallback(stmt)
@@ -1270,11 +1283,10 @@ class RpyEmitter:
         lines.append("menu:")
         if menu_match.outline is not None:
             lines.append(f"    {self._render_string(menu_match.outline)}")
-        for choice in menu_match.choices:
+        for index, choice in enumerate(menu_match.choices):
             lines.append(f"    {self._render_string(choice.text)}:")
-            choice_lines = self._emit_menu_choice_body(choice, menu_match, label_map, index_by_label)
-            if not choice_lines:
-                choice_lines = ["pass"]
+            choice_lines = [self._store_menu_choice(index)]
+            choice_lines.extend(self._emit_menu_choice_body(choice, menu_match, label_map, index_by_label))
             lines.extend(self._indent_lines(choice_lines, 2))
         return lines
 
@@ -1312,9 +1324,9 @@ class RpyEmitter:
         lines: list[str] = ["menu:"]
         if outline is not None:
             lines.append(f"    {self._render_string(outline)}")
-        for option_text in options:
+        for index, option_text in enumerate(options):
             lines.append(f"    {self._render_string(option_text)}:")
-            lines.append("        pass")
+            lines.append(f"        {self._store_menu_choice(index)}")
         return lines
 
     def _emit_menu_choice_body(
@@ -1495,25 +1507,33 @@ class RpyEmitter:
     def _is_int_literal(self, expr: Expr, value: int) -> bool:
         return isinstance(expr, IntLiteral) and expr.value == value
 
+    @staticmethod
+    def _runtime_args(call: CallExpr) -> tuple[Expr, ...]:
+        # The Ren'Py message handler takes flags, speaker, text. The BGI
+        # prototype (and C output) takes text, speaker, flags.
+        if call_opcode(call) == "f_140" and len(call.args) == 5:
+            return call.args[::-1]
+        return call.args
+
     def _render_call_stmt(self, call: CallExpr) -> str:
         callee = CALL_NAME_ALIASES.get(call.callee, call.callee)
-        if (
-            call_opcode(call) in {"f_0f0", "f_0f3"}
-            and len(call.args) == 1
-            and isinstance(call.args[0], StringLiteral)
-            and self.emit_options.lowercase_labels
-        ):
-            target_label = self._lookup_external_script_label(call.args[0].value)
-            if target_label is None:
-                target_label = derive_script_label(call.args[0].value, self.emit_options)
-            return self._render_bgi_statement(callee, (StringLiteral(target_label),))
-        return self._render_bgi_statement(callee, call.args)
+        opcode = call_opcode(call)
+        if opcode in {"f_0f0", "f_0f3", "f_0d0"} and len(call.args) == 1 and isinstance(call.args[0], StringLiteral):
+            target = call.args[0].value
+            label = self._lookup_external_script_label(target) or derive_script_label(target, self.emit_options)
+            if opcode != "f_0f0":
+                return f"jump {label}"
+            return self._render_bgi_statement(callee, (StringLiteral(label),))
+        return self._render_bgi_statement(callee, self._runtime_args(call))
 
     def _render_bgi_statement(self, callee: str, args: tuple[Expr, ...]) -> str:
         opcode = self._sanitize_callable_name(callee)
         if not args:
             return f"bgi {opcode}"
         rendered_args = [self._render_expr(arg) for arg in args]
+        # The custom bgi statement parser accepts literal lists only.
+        if not all(isinstance(arg, (IntLiteral, StringLiteral, LabelRef)) for arg in args):
+            return f"$ {opcode}([{', '.join(rendered_args)}])"
         return f"bgi {opcode} [{', '.join(rendered_args)}]"
 
     def _lookup_external_script_label(self, script_name: str) -> str | None:
@@ -1559,7 +1579,7 @@ class RpyEmitter:
                 block.terminator.target
                 for block_index, block in enumerate(function.blocks)
                 if isinstance(block.terminator, BranchStmt)
-                and block.terminator.jump_if_false
+                and not block.terminator.jump_if_false
                 and (target_index := index_by_label.get(block.terminator.target)) is not None
                 and target_index < block_index
                 and self._extract_registered_label_argument(block.terminator.condition) == stmt.registered_name
@@ -1605,8 +1625,8 @@ class RpyEmitter:
             return expr.name or f"param_{expr.index}"
         if isinstance(expr, LabelRef):
             if self._active_label_map is not None:
-                return self._map_internal_label(expr.name, self._active_label_map)
-            return self._sanitize_label(expr.name)
+                return self._render_string(self._map_internal_label(expr.name, self._active_label_map))
+            return self._render_string(self._sanitize_label(expr.name))
         if isinstance(expr, BasePointer):
             return "base"
         if isinstance(expr, AddressOf):
@@ -1654,10 +1674,10 @@ class RpyEmitter:
             if expr.callee in self.user_function_names:
                 rendered_args = ", ".join(self._render_expr(arg) for arg in expr.args)
                 return f"{callee}({rendered_args})"
-            if len(expr.args) == 1:
-                return f"{callee}([{self._render_expr(expr.args[0])}])"
-            rendered_args = ", ".join(self._render_expr(arg) for arg in expr.args)
-            return f"{callee}({rendered_args})"
+            if not expr.args:
+                return f"{callee}()"
+            rendered_args = ", ".join(self._render_expr(arg) for arg in self._runtime_args(expr))
+            return f"{callee}([{rendered_args}])"
         if isinstance(expr, UnknownExpr):
             return expr.text
         return repr(expr)
@@ -1869,7 +1889,7 @@ class RpyEmitter:
         indices = {block.label: index for index, block in enumerate(function.blocks)}
         for index, block in enumerate(function.blocks):
             branch = block.terminator
-            if not isinstance(branch, BranchStmt) or not branch.jump_if_false:
+            if not isinstance(branch, BranchStmt) or branch.jump_if_false:
                 continue
             target_index = indices.get(branch.target)
             if target_index is None or target_index >= index:
@@ -1895,7 +1915,7 @@ class RpyEmitter:
 
         for block_index, block in enumerate(function.blocks):
             terminator = block.terminator
-            if not isinstance(terminator, BranchStmt) or not terminator.jump_if_false:
+            if not isinstance(terminator, BranchStmt) or terminator.jump_if_false:
                 continue
 
             target_index = index_by_label.get(terminator.target)
@@ -2265,7 +2285,7 @@ class BscPythonEmitter(RpyEmitter):
         self.user_function_names = {function.name for function in module.functions}
         if self.project_context is not None:
             for import_name in module.metadata.imports:
-                imported_script = self._lookup_unique_project_script(derive_script_name(import_name))
+                imported_script = self._lookup_unique_project_script(derive_script_name(import_name).removesuffix("._bs"))
                 if imported_script is None:
                     continue
                 self.user_function_names.update(
@@ -2289,10 +2309,18 @@ class BscPythonEmitter(RpyEmitter):
             lines.append("    pass")
             return "\n".join(lines).rstrip() + "\n"
 
+        entry_name = None
         for index, function in enumerate(module.functions):
             if index:
                 lines.append("")
-            lines.extend(self._indent_lines(self._emit_python_function(function), 1))
+            name = function.name
+            if name == "main" and not function.arg_count and self.script_label:
+                # BSC files can be invoked as scripts. Distinguish their main
+                # functions in the shared store and expose the script label.
+                name = entry_name = f"bgi_entry_{self._sanitize_label(self.script_label)}"
+            lines.extend(self._indent_lines(self._emit_python_function(function, name), 1))
+        if entry_name is not None:
+            lines.extend(["", f"label {self._sanitize_label(self.script_label)}:", f"    $ {entry_name}()", "    return"])
         helper_lines = self._python_helper_definition_lines()
         if helper_lines:
             lines[init_index + 1:init_index + 1] = [
@@ -2301,9 +2329,9 @@ class BscPythonEmitter(RpyEmitter):
             ]
         return "\n".join(lines).rstrip() + "\n"
 
-    def _emit_python_function(self, function: Function) -> list[str]:
+    def _emit_python_function(self, function: Function, name: str) -> list[str]:
         params = function.params if len(function.params) == function.arg_count else [f"arg{index}" for index in range(function.arg_count)]
-        lines = [f"def {function.name}({', '.join(params)}):"]
+        lines = [f"def {name}({', '.join(params)}):"]
         array_sizes = collect_function_local_array_sizes(function)
         previous_array_sizes = self._active_array_sizes
         self._active_array_sizes = array_sizes
@@ -2384,7 +2412,7 @@ class BscPythonEmitter(RpyEmitter):
 
     def _render_python_call_stmt(self, call: CallExpr) -> str:
         callee = self._sanitize_callable_name(CALL_NAME_ALIASES.get(call.callee, call.callee))
-        rendered_args = ", ".join(self._render_expr(arg) for arg in call.args)
+        rendered_args = ", ".join(self._render_expr(arg) for arg in self._runtime_args(call))
         if callee in self.user_function_names:
             return f"{callee}({rendered_args})"
         if not call.args:

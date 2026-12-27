@@ -9,12 +9,12 @@ import tempfile
 
 from PyQt6.QtCore import QStandardPaths
 
-CACHE_VERSION = 4  # Refresh cached scans for inline selection option buffers.
+CACHE_VERSION = 5  # Include history, indirect text arguments and ASCII samples.
 
 
 def _cache_path(key):
     root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)) / "bgi_toolkit" / "text_function_scans"
-    digest = hashlib.sha256(json.dumps(key, ensure_ascii=False).encode("utf-8")).hexdigest()
+    digest = hashlib.blake2b(json.dumps(key, ensure_ascii=False).encode("utf-8")).hexdigest()
     return root / (digest + ".json")
 
 

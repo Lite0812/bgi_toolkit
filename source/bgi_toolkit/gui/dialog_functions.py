@@ -375,6 +375,10 @@ class TextFunctionDialog(QDialog):
                 row["role"] = self.original_rules.get(key, {}).get(row["position"], "auto")
             if group["arguments"] and all(split_role_spec(row["role"])[0] == "ignore" for row in group["arguments"]):
                 group["enabled"] = False
+                # Whole-function exclusions are saved as ignore rules for every
+                # parameter. Rechecking the function should restore automatic roles.
+                for row in group["arguments"]:
+                    row["role"] = "auto"
         maps, mapping_errors = load_function_display_maps()
         parent = self.parent()
         if mapping_errors and parent is not None and hasattr(parent, "log_view"):
@@ -389,7 +393,7 @@ class TextFunctionDialog(QDialog):
             else:
                 top.setFlags(top.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                 ui_call(top, 'setText', 3, tr('无可提取文本'))
-                ui_call(top, 'setToolTip', 3, tr('当前调用没有可静态定位的非 ASCII 字符串；此项用于查看函数编号、名表名和调用次数。'))
+                ui_call(top, 'setToolTip', 3, tr('当前调用没有可定位的文字，可查看函数编号、名称和调用次数。'))
             ui_call(top, 'setToolTip', 0, group.get('source', ''))
             ui_call(top, 'setToolTip', 1, source_text(top, 'setText', 1, fallback=top.text(1)))
             for row in sorted(group["arguments"], key=lambda row: row["position"]):
@@ -571,7 +575,7 @@ class TextFunctionDialog(QDialog):
 
     def show_help(self):
         QMessageBox.information(self, tr('怎么选择和配对文字'),
-            tr('1. 先看原文，再选类型\n“姓名”是说话的人，“正文”是他说的话，“选项”是菜单文字。“忽略”表示不提取，“自动”让工具判断。\n\n2. 颜色表示“哪段话配哪个姓名”\n同一函数里，蓝色正文配蓝色姓名，红色正文配红色姓名。颜色没有固定的人物含义，只用来分组。有姓名时才自动配色；没有姓名的正文默认选“无”，单独导出。\n\n3. 修改配对，点下拉框旁的颜色圆点或“无”\n给正文选择“与姓名配对”，就能换成对应的人名。选“无”让这项单独导出。不同姓名要用不同颜色，可以点“新建配对组”。选项和忽略的文字不用配姓名。\n\n4. 同一个人说了好几段话\n例如：一个姓名和两段正文都选蓝色，就会导出两条记录，每条都有这个姓名和一段正文。翻译时，同一个姓名要改成一样的译名，导回时才不会冲突。\n\n5. 配不上的地方会提醒\n姓名没有正文时，可以返回修改，也可以只导出姓名。两个姓名不能用同一种颜色，需要先给其中一个换色。\n\n6. 选项和提示文字默认提取\nSelect 等选择函数里的选项会默认提取，菜单上的提示文字（outline）会作为正文单独提取。不需要的文字选“忽略”；整个函数都不需要，就取消左边的勾选。只有半角英文、数字和符号的原文会跳过，译文不受这个限制。\n\n7. 不用每次重新扫描\n扫描结果会保存，重新打开直接使用。要更新时，手动点“重新扫描”。“显示全部函数”会列出没有可提取文字的函数；搜索和“仅显示已启用”可以一起用，都不会重新扫描。'))
+            tr('1. 先看原文，再选类型\n“姓名”是说话的人，“正文”是他说的话，“选项”是菜单文字。“忽略”表示不提取，“自动”让工具判断。\n\n2. 颜色表示“哪段话配哪个姓名”\n同一函数里，蓝色正文配蓝色姓名，红色正文配红色姓名。颜色没有固定的人物含义，只用来分组。有姓名时才自动配色；没有姓名的正文默认选“无”，单独导出。\n\n3. 修改配对，点下拉框旁的颜色圆点或“无”\n给正文选择“与姓名配对”，就能换成对应的人名。选“无”让这项单独导出。不同姓名要用不同颜色，可以点“新建配对组”。选项和忽略的文字不用配姓名。\n\n4. 同一个人说了好几段话\n例如：一个姓名和两段正文都选蓝色，就会导出两条记录，每条都有这个姓名和一段正文。翻译时，同一个姓名要改成一样的译名，导回时才不会冲突。\n\n5. 配不上的地方会提醒\n姓名没有正文时，可以返回修改，也可以只导出姓名。两个姓名不能用同一种颜色，需要先给其中一个换色。\n\n6. 选项和提示文字默认提取\nSelect 等选择函数里的选项会默认提取，菜单上的提示文字（outline）会作为正文单独提取。不需要的文字选“忽略”；整个函数都不需要，就取消左边的勾选。英文也会列出。历史文本和能定位到的选项文字会归到使用它们的函数。请保留资源名和文件路径的原值。\n\n7. 不用每次重新扫描\n扫描结果会保存，重新打开直接使用。要更新时，手动点“重新扫描”。“显示全部函数”会列出没有可提取文字的函数；搜索和“仅显示已启用”可以一起用，都不会重新扫描。'))
 
     def update_pairing_notice(self, *_):
         if self._loading_pairs:

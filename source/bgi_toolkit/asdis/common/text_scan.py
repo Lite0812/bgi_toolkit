@@ -83,6 +83,7 @@ def merge_scan_groups(merged, groups, source):
                 if old["auto_role"] != row["auto_role"]:
                     old["uncertain"] = True
                 old["samples"] = list(dict.fromkeys(old["samples"] + row["samples"]))[:3]
+        previous["arguments"].sort(key=lambda row: row["position"])
 
 
 def _worker_main():

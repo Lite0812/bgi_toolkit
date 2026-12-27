@@ -196,6 +196,7 @@ class Function:
     params: list[str] = field(default_factory=list)
     param_types: list[str] = field(default_factory=list)
     blocks: list[BasicBlock] = field(default_factory=list)
+    string_buffers: set[int] = field(default_factory=set)
 
 
 @dataclass(slots=True)

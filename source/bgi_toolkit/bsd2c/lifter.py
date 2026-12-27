@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 import re
 
+from ..asdis.common.asdis import unescape
 from .asm_parser import AssemblyFunction, AssemblyModule, AsmInstruction, AsmLabel
 from .builtin_functions import builtin_resolver_scope, call_opcode, load_builtin_resolver, signature_opcode
 from .ignore_config import DEFAULT_IGNORE_BUILTIN_CONFIG, IGNORED_BUILTIN_OPCODES, IgnoreBuiltinConfig
@@ -129,7 +130,7 @@ def should_ignore_builtin_call(
 def is_terminating_opcode(opcode: str, source_type: str) -> bool:
     if opcode in TERMINATING_OPS:
         return True
-    return source_type in {"bs5", "bss"} and load_builtin_resolver().resolve(opcode) in {"f_016", "f_017"}
+    return load_builtin_resolver().resolve(opcode) in {"f_016", "f_017"}
 
 
 @dataclass(slots=True)
@@ -141,7 +142,7 @@ class RawBlock:
 def strip_quotes(token: str) -> str:
     if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
         token = token[1:-1]
-    return token.replace(r'\"', '"').replace(r"\\", "\\")
+    return unescape(token) if "\\" in token else token
 
 
 def resolve_builtin_call_name(opcode: str, signature: Signature | None) -> str:
@@ -189,7 +190,7 @@ def stack_effect(instr: AsmInstruction) -> tuple[int, int] | None:
         return 1, -1
     if opcode == "load":
         return 1, 0
-    if opcode == "move":
+    if opcode in {"move", "f_048"}:
         return 2, -2
     if opcode in ARITHMETIC_OPS or opcode in COMPARE_OPS:
         return 2, -1
@@ -203,7 +204,7 @@ def stack_effect(instr: AsmInstruction) -> tuple[int, int] | None:
 
 
 def infer_call_arg_count_from_depth(stack_depth: int, next_item: AsmInstruction | None) -> int:
-    if next_item and next_item.opcode == "move" and stack_depth:
+    if next_item and next_item.opcode in {"move", "f_048"} and stack_depth:
         return max(0, stack_depth - 1)
     return stack_depth
 
@@ -223,6 +224,8 @@ def infer_result_usage(
     instructions: list[AsmInstruction],
     start_index: int = 0,
     builtin_signatures: SignatureLibrary | None = None,
+    script_arities: dict[str, int] | None = None,
+    internal_call_names: dict[str, str] | None = None,
 ) -> bool:
     stack = [False] * prefix_depth + [True]
     pending_nargs: int | None = None
@@ -276,7 +279,7 @@ def infer_result_usage(
             stack.append(depends_on_result)
             continue
 
-        if opcode == "move":
+        if opcode in {"move", "f_048"}:
             if len(stack) < 2:
                 return False
             value = stack.pop()
@@ -295,25 +298,31 @@ def infer_result_usage(
                 return False
             return stack.pop()
 
-        if opcode == "jc":
+        if opcode in {"jc", "f_017"}:
             if len(stack) < 2:
                 return False
             target = stack.pop()
             condition = stack.pop()
             return target or condition
 
-        if opcode == "call":
+        if opcode in {"call", "f_01c"}:
             if not stack:
                 return False
-
-            callee = stack.pop()
-            if callee:
+            if stack.pop():
                 return True
-
-            arg_total = pending_nargs if pending_nargs is not None else infer_call_arg_count_from_depth(len(stack), next_item)
+            # Keep an outer operand alive across nested calls. A name/offset
+            # pushed immediately before the call identifies the callee.
+            prev = instructions[index - 1] if index else None
+            arity = pending_nargs
+            if arity is None and prev and prev.opcode in {"push_string", "push_offset"} and prev.args:
+                name = strip_quotes(prev.args[0])
+                if prev.opcode == "push_offset":
+                    name = (internal_call_names or {}).get(name, name)
+                arity = (script_arities or {}).get(name, arity)
+            if arity is None:
+                arity = infer_call_arg_count_from_depth(len(stack), next_item)
             pending_nargs = None
-            consumed = consume_dependency_args(stack, arg_total)
-            if any(consumed):
+            if any(consume_dependency_args(stack, arity)):
                 return True
             stack.append(False)
             continue
@@ -323,35 +332,17 @@ def infer_result_usage(
                 return False
             return stack.pop()
 
-        # Imported/dynamic call: pop the callee name, then only the args for
-        # this callsite. A prior call result sitting below those pushes belongs
-        # to an earlier statement and must not count as "used".
-        if opcode == "f_01c":
-            if not stack:
-                return False
-            if stack.pop():
-                return True
-            if pending_nargs is not None:
-                arg_total = pending_nargs
-                pending_nargs = None
-                consumed = consume_dependency_args(stack, arg_total)
-                if any(consumed):
-                    return True
-            else:
-                while stack and not stack[-1]:
-                    stack.pop()
-            if any(stack):
-                return False
-            stack.append(False)
-            continue
-
         if opcode not in CORE_OPS:
-            arg_total = pending_nargs if pending_nargs is not None else infer_call_arg_count_from_depth(len(stack), next_item)
+            if pending_nargs is not None:
+                arg_total = expand_direct_call_arg_count(signature, pending_nargs)
+            elif signature and not signature.variadic:
+                arg_total = expand_direct_call_arg_count(signature, signature.arg_count)
+            else:
+                arg_total = infer_call_arg_count_from_depth(len(stack), next_item)
             pending_nargs = None
             consumed = consume_dependency_args(stack, arg_total)
             if any(consumed):
                 return True
-            signature = builtin_signatures.get(opcode) if builtin_signatures is not None else None
             if signature is not None and signature.returns_value:
                 stack.append(False)
                 continue
@@ -582,6 +573,8 @@ def lift_direct_call(
     ignore_builtin_config: IgnoreBuiltinConfig | None,
     statement_stack_base_depth: int,
     following_index: int = 0,
+    script_arities: dict[str, int] | None = None,
+    internal_call_names: dict[str, str] | None = None,
 ) -> tuple[ExprStmt | None, Expr | None]:
     opcode = item.opcode
     signature = builtin_signatures.get(opcode)
@@ -592,11 +585,11 @@ def lift_direct_call(
     signature_arg_total = expand_direct_call_arg_count(signature, signature.arg_count) if signature is not None else 0
     if pending_nargs is not None:
         arg_total = expand_direct_call_arg_count(signature, pending_nargs)
-        if signature is not None and signature.variadic:
-            arg_total = max(arg_total, required_arg_total)
     elif signature is not None:
         if signature.variadic:
             arg_total = max(required_arg_total, len(item.args), inferred_arg_total)
+        elif signature.source == "game" and required_arg_total == signature_arg_total:
+            arg_total = signature_arg_total
         elif callsite_has_explicit_expression_boundary(next_item):
             arg_total = inferred_arg_total
         else:
@@ -605,7 +598,7 @@ def lift_direct_call(
         arg_total = len(item.args)
     else:
         arg_total = inferred_arg_total
-    raw_args = resolve_direct_call_args(item, stack, arg_total, preserve_order=is_bs5_like_source_type(source_type))
+    raw_args = resolve_direct_call_args(item, stack, arg_total, preserve_order=pending_nargs is not None)
     args = normalize_direct_call_args(raw_args, signature)
     if should_ignore_builtin_call(builtin_name, source_type, ignore_builtin_config, builtin_signatures):
         return None, None
@@ -615,7 +608,7 @@ def lift_direct_call(
     # the next real call (text scans keep them; normal C output hides them).
     if builtin_name in {"f_07b", "f_07e"} or (signature is not None and not signature.returns_value):
         return ExprStmt(call_expr), None
-    if infer_result_usage(len(stack), following, following_index, builtin_signatures):
+    if infer_result_usage(len(stack), following, following_index, builtin_signatures, script_arities, internal_call_names):
         return None, call_expr
     return ExprStmt(call_expr), None
 
@@ -655,16 +648,15 @@ def lift_user_call(
         callee_name = internal_call_names.get(callee_expr.name, callee_expr.name)
     else:
         callee_name = "call"
-    if callee_name in script_arities:
-        arg_total = script_arities[callee_name]
-    else:
-        arg_total = pending_nargs if pending_nargs is not None else infer_call_arg_count(stack, next_item)
+    arg_total = pending_nargs if pending_nargs is not None else script_arities.get(callee_name)
+    if arg_total is None:
+        arg_total = infer_call_arg_count(stack, next_item)
     args = consume_user_call_args(stack, arg_total)
     call_expr = CallExpr(callee=callee_name, args=tuple(args), builtin_opcode="")
     signature = script_signatures.get(callee_name)
     if signature is not None and not signature.returns_value:
         return ExprStmt(call_expr), None
-    if infer_result_usage(len(stack), following, following_index, builtin_signatures):
+    if infer_result_usage(len(stack), following, following_index, builtin_signatures, script_arities, internal_call_names):
         return None, call_expr
     return ExprStmt(call_expr), None
 
@@ -767,6 +759,16 @@ def lift_block(
             index += 1
             continue
 
+        if opcode == "f_048":
+            # A string assignment has the same stack layout as move. Copy the
+            # contents into the destination buffer rather than assigning a pointer.
+            value = pop_expr(stack, "move_value")
+            target = pop_expr(stack, "move_target")
+            block.body.append(ExprStmt(CallExpr("f_CopyStrings", (target, value), "f_090")))
+            statement_stack_base_depth = len(stack)
+            index += 1
+            continue
+
         if opcode == "move":
             size = int(item.args[0], 0)
             value = pop_expr(stack, "move_value")
@@ -783,7 +785,7 @@ def lift_block(
                 value = pop_expr(stack, "move_arg_value")
                 block.body.append(AssignStmt(target=target, value=value))
             else:
-                final_index = arg_count - 1 - arg_index if source_type in {"bsc", "bss"} and arg_count else arg_index
+                final_index = arg_count - 1 - arg_index if arg_count else arg_index
                 block.body.append(AssignStmt(target=target, value=ArgRef(size=size, index=max(0, final_index))))
                 arg_index += 1
             statement_stack_base_depth = len(stack)
@@ -814,26 +816,7 @@ def lift_block(
             index += 1
             continue
 
-        if source_type in {"bs5", "bss"} and opcode == "f_016":
-            target = pop_expr(stack, "f_016_target")
-            pending_nargs = None
-            if isinstance(target, LabelRef):
-                block.terminator = JumpStmt(target.name)
-            else:
-                block.terminator = RawStmt("f_016();")
-            break
-
-        if source_type in {"bs5", "bss"} and opcode == "f_017":
-            target = pop_expr(stack, "f_017_target")
-            condition = pop_expr(stack, "f_017_condition")
-            pending_nargs = None
-            if isinstance(target, LabelRef):
-                block.terminator = BranchStmt(condition=condition, target=target.name, jump_if_false=True)
-            else:
-                block.terminator = RawStmt("f_017();")
-            break
-
-        if opcode == "jmp":
+        if opcode in {"jmp", "f_016"}:
             target = pop_expr(stack, "jmp_target")
             if isinstance(target, LabelRef):
                 block.terminator = JumpStmt(target.name)
@@ -841,11 +824,13 @@ def lift_block(
                 block.terminator = RawStmt("jmp();")
             break
 
-        if opcode == "jc":
+        if opcode in {"jc", "f_017"}:
             target = pop_expr(stack, "jc_target")
             condition = pop_expr(stack, "jc_condition")
             if isinstance(target, LabelRef):
-                block.terminator = BranchStmt(condition=condition, target=target.name, jump_if_false=True)
+                # Both branch encodings carry the value that takes the jump.
+                on_zero = not item.args or int(item.args[0], 0) == 0
+                block.terminator = BranchStmt(condition, target.name, jump_if_false=on_zero)
             else:
                 block.terminator = RawStmt("jc();")
             break
@@ -921,7 +906,9 @@ def lift_block(
                     arg_total = max(signature.required_arg_count, infer_call_arg_count(stack, next_item))
                 else:
                     arg_total = signature.arg_count if signature is not None else 1
-                args = consume_direct_call_args(stack, arg_total, preserve_order=is_bs5_like_source_type(source_type))
+                args = consume_direct_call_args(stack, arg_total, preserve_order=pending_nargs is not None)
+                if call_observer is not None:
+                    call_observer(item, CallExpr(item.opcode, tuple(args), opcode), block)
                 registered_label = extract_registered_label_name(args)
                 is_default_script_entry = (
                     len(args) == 1 and isinstance(args[0], IntLiteral) and args[0].value == 0
@@ -939,11 +926,11 @@ def lift_block(
                 if registered_label is not None and (
                     (next_item is not None and next_item.opcode == "call")
                     or next_is_internal_label_call
-                    or next_builtin_name in {"f_0f3", "f_0f0"}
+                    or next_builtin_name in {"f_0d0", "f_0f3", "f_0f0"}
                 ):
                     pending_registered_label = registered_label
                     pending_register_callee = item.opcode
-                elif is_default_script_entry and next_builtin_name in {"f_0f3", "f_0f0"}:
+                elif is_default_script_entry and next_builtin_name in {"f_0d0", "f_0f3", "f_0f0"}:
                     # A zero registration selects the target script's default entry.
                     # It is call metadata, not a standalone RegisterLabel invocation.
                     pending_registered_label = None
@@ -955,11 +942,13 @@ def lift_block(
                 index += 1
                 continue
 
-            if pending_registered_label is not None and builtin_name in {"f_0f3", "f_0f0"}:
+            if pending_registered_label is not None and builtin_name in {"f_0d0", "f_0f3", "f_0f0"}:
                 if item.args:
-                    script_arg = token_to_expr(item.args[0])
+                    script_arg = token_to_expr(item.args[0], item.line_no, 0)
                 else:
                     script_arg = pop_expr(stack, "script_target")
+                if call_observer is not None:
+                    call_observer(item, CallExpr(item.opcode, (script_arg,), opcode), block)
                 block.body.append(
                     RegisteredScriptJumpStmt(
                         registered_name=pending_registered_label,
@@ -976,19 +965,12 @@ def lift_block(
             if opcode == "f_01c" and stack and isinstance(stack[-1], StringLiteral):
                 target = stack.pop()
                 callee_name = target.value if isinstance(target, StringLiteral) else "f_01c"
-                # Restrict to values pushed since the last statement boundary.
-                # f_01c cannot know callee arity ahead of time; the callsite
-                # stack delta is the only safe upper bound.
-                statement_stack_depth = max(
-                    0, len(stack) - min(statement_stack_base_depth, len(stack))
-                )
-                if pending_nargs is not None:
-                    fallback_arg_total = pending_nargs
-                else:
-                    fallback_arg_total = infer_call_arg_count_from_depth(
-                        statement_stack_depth, next_item
-                    )
-                arg_total = script_arities.get(callee_name, fallback_arg_total)
+                # The explicit count belongs to this callsite, including
+                # omitted trailing defaults. Use a declaration only if absent.
+                arg_total = pending_nargs if pending_nargs is not None else script_arities.get(callee_name)
+                if arg_total is None:
+                    depth = max(0, len(stack) - statement_stack_base_depth)
+                    arg_total = infer_call_arg_count_from_depth(depth, next_item)
                 signature = script_signatures.get(callee_name)
                 returns_value = signature is None or signature.returns_value
                 # Like a local call, an imported function consumes its own
@@ -996,7 +978,7 @@ def lift_block(
                 # below them. Do not turn that address into an extra argument.
                 args = consume_user_call_args(stack, arg_total)
                 call_expr = CallExpr(callee=callee_name, args=tuple(args), builtin_opcode="")
-                if returns_value and infer_result_usage(len(stack), instructions, following_index, builtin_signatures):
+                if returns_value and infer_result_usage(len(stack), instructions, following_index, builtin_signatures, script_arities, internal_call_names):
                     stmt, result_expr = None, call_expr
                 else:
                     if stack and all(isinstance(expr, CallExpr) for expr in stack):
@@ -1015,6 +997,8 @@ def lift_block(
                     ignore_builtin_config,
                     statement_stack_base_depth,
                     following_index=following_index,
+                    script_arities=script_arities,
+                    internal_call_names=internal_call_names,
                 )
             pending_nargs = None
             if call_observer is not None:
@@ -1205,15 +1189,11 @@ def local_use_count_in_stmt(stmt) -> Counter[int]:
     return counts
 
 
-# Keep the existing value-call optimization policy stable when prototypes or
-# display names are edited. These are the engine IDs previously selected by
-# the Get/Load/Convert name prefixes.
+# Only calls without writes or state changes can be discarded or moved. In
+# particular, random draws and getters that write to output buffers must stay.
 PURE_VALUE_CALL_OPCODES = frozenset({
-    "f_0aa", "f_210", "f_0a8", "f_0ac", "f_2ee", "f_2e2", "f_12f",
-    "f_0e7", "f_2e5", "f_222", "f_2e4", "f_094", "f_0e5", "f_18f",
-    "f_2e1", "f_2f4", "f_0ea", "f_0e8", "f_2ec", "f_266", "f_2e0",
-    "f_102", "f_22a", "f_320", "f_2e7", "f_0a0", "f_0ec", "f_135",
-    "f_099", "f_101", "f_100", "f_128", "f_443", "f_0e3", "f_0e1",
+    "f_094", "f_0a8", "f_0aa", "f_0ac", "f_0e1", "f_0e3", "f_0e5",
+    "f_0e7", "f_0e8", "f_0ea", "f_128", "f_12f", "f_210",
 })
 
 
@@ -2345,8 +2325,11 @@ def rewrite_expr_for_output(expr: Expr, params: list[str], builtin_signatures: S
         return UnaryExpr(expr.op, rewrite_expr_for_output(expr.value, params, builtin_signatures))
     if isinstance(expr, CallExpr):
         args = tuple(rewrite_expr_for_output(arg, params, builtin_signatures) for arg in expr.args)
-        signature = builtin_signatures.get(expr.callee)
-        callee = display_callee_name(expr.callee, signature)
+        signature = builtin_signatures.get(expr.builtin_opcode or expr.callee)
+        if expr.builtin_opcode and signature and signature.source == "game":
+            callee = "f_" + signature.name
+        else:
+            callee = display_callee_name(expr.callee, signature)
         return CallExpr(callee, args, expr.builtin_opcode)
     return expr
 
@@ -2526,6 +2509,24 @@ def apply_parameter_rewrite(function: Function) -> Function:
     return function
 
 
+def identify_string_buffers(
+    function: Function, builtins: SignatureLibrary, scripts: dict[str, Signature]
+) -> None:
+    """Record local byte buffers before simplifying expressions or renaming calls."""
+    for block in function.blocks:
+        for stmt in [*block.body, block.terminator]:
+            for root in iter_stmt_exprs(stmt):
+                for expr in iter_expr_tree(root):
+                    if not isinstance(expr, CallExpr) or not any(isinstance(a, AddressOf) for a in expr.args):
+                        continue
+                    sig = builtins.get(expr.builtin_opcode) if expr.builtin_opcode else scripts.get(expr.callee)
+                    if sig is None:
+                        continue
+                    for spec, arg in zip(sig.params, expr.args):
+                        if spec.type_name == "char*" and isinstance(arg, AddressOf) and isinstance(arg.target, LocalVar):
+                            function.string_buffers.add(arg.target.offset)
+
+
 def lift_function(
     function: AssemblyFunction,
     source_type: str,
@@ -2562,6 +2563,8 @@ def lift_function(
     lifted = apply_parameter_rewrite(Function(name=function.name, return_type=return_type, arg_count=arg_count, blocks=blocks))
     if known_signature is not None:
         _apply_seed_signature(lifted, known_signature)
+    if any(i.opcode == "push_base_offset" for i in function.items if isinstance(i, AsmInstruction)):
+        identify_string_buffers(lifted, builtin_signatures, script_signatures)
     return lifted
 
 

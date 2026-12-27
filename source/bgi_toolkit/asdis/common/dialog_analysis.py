@@ -9,8 +9,8 @@ import re
 from ...bsd2c.asm_parser import AsmInstruction, parse_assembly_text
 from ...bsd2c.builtin_functions import builtin_resolver_scope
 from ...bsd2c.ignore_config import IgnoreBuiltinConfig
-from ...bsd2c.emitter import match_select_setup_sources
-from ...bsd2c.ir import AssignStmt, CallExpr, Function, LocalVar, StringLiteral
+from ...bsd2c.emitter import evaluate_int_constant, match_local_array_index, match_select_setup_sources
+from ...bsd2c.ir import AddressOf, AssignStmt, CallExpr, DerefExpr, ExprStmt, Function, LocalVar, StringLiteral
 from ...bsd2c.lifter import (CORE_OPS, build_internal_arity_map, build_internal_call_name_map,
     lift_block, split_basic_blocks, token_to_expr, finalize_cfg, compute_reaching_value_states,
     expand_expr_with_reaching_values, rewrite_stmt_with_reaching_values, advance_reaching_value_state)
@@ -43,7 +43,8 @@ def _canonical_function(name, v0):
         name = {"f_PrintMessage": "f_010", "f_SetName": "f_014", "f_Select": "f_0b0"}.get(name, name)
     if RAW_NAME.fullmatch(name):
         return name.lower()
-    return _stable_aliases().get(name, name.lstrip("_"))
+    aliases = _stable_aliases()
+    return aliases.get(name, aliases.get(name.lstrip("_"), name.lstrip("_")))
 
 
 def split_role_spec(spec):
@@ -154,6 +155,98 @@ def _literal_argument(expr, position, lines):
     return TextArgument(position, asdis.unescape(literals[literal_index][1]), index, expr.literal_index)
 
 
+class _BufferSources:
+    """Trace text writes backwards from the call using the buffer."""
+
+    def __init__(self, blocks):
+        self.predecessors = {}
+        self.writes = {}
+        self.indices = {}
+        self.strings = set()
+        for block in blocks:
+            for label in block.successor_labels:
+                self.predecessors.setdefault(label, []).append(block)
+            for index, stmt in enumerate(block.body):
+                if isinstance(stmt, AssignStmt) and isinstance(stmt.target, DerefExpr):
+                    slot = match_local_array_index(stmt.target.address)
+                    if not slot:
+                        continue
+                    offset, subscript = slot
+                    element = evaluate_int_constant(subscript)
+                    if element is None or element < 0:
+                        continue
+                    self.indices.setdefault(offset, set()).add(element)
+                    key, value = (offset, element), stmt.value
+                elif isinstance(stmt, AssignStmt) and isinstance(stmt.target, LocalVar):
+                    key, value = (stmt.target.offset, None), stmt.value
+                elif (isinstance(stmt, ExprStmt) and isinstance(stmt.value, CallExpr)
+                      and stmt.value.builtin_opcode == "f_090" and len(stmt.value.args) == 2):
+                    dest, value = stmt.value.args
+                    if not isinstance(dest, AddressOf) or not isinstance(dest.target, LocalVar):
+                        continue
+                    key = (dest.target.offset, None)
+                else:
+                    continue
+                if isinstance(value, (StringLiteral, AddressOf, LocalVar)):
+                    self.strings.add(key)
+                self.writes.setdefault((block.label, key), []).append((index, value))
+
+    def literals(self, block, index, key):
+        pending = [(block, index, key)]
+        seen, results = set(), {}
+        while pending:
+            current, end, slot = pending.pop()
+            state = current.label, end, slot
+            if state in seen:
+                continue
+            seen.add(state)
+            for at, value in reversed(self.writes.get((current.label, slot), ())):
+                if at >= end:
+                    continue
+                if isinstance(value, StringLiteral) and value.value:
+                    results[value.source_line, value.literal_index] = value
+                elif isinstance(value, AddressOf) and isinstance(value.target, LocalVar):
+                    pending.append((current, at, (value.target.offset, None)))
+                elif isinstance(value, LocalVar):
+                    pending.append((current, at, (value.offset, None)))
+                break
+            else:
+                pending.extend((prev, len(prev.body), slot)
+                               for prev in self.predecessors.get(current.label, ()))
+        return results.values()
+
+    def arguments(self, call, block, index, lines):
+        key = canonical_function(call.callee)
+        for pos, expr in enumerate(call.args, 1):
+            if isinstance(expr, LocalVar):
+                slots = [(expr.offset, None)]
+            elif isinstance(expr, AddressOf) and isinstance(expr.target, LocalVar):
+                offset = expr.target.offset
+                fields = self.indices.get(offset, ())
+                if pos == 2 and key in {"f_168", "f_169"}:
+                    # Icon records contain filenames alongside the history and display strings.
+                    stride, text_fields = (4, {3}) if key == "f_168" else (16, {9, 10})
+                    count = evaluate_int_constant(call.args[0])
+                    slots = [(offset, n) for n in sorted(fields) if n % stride in text_fields
+                             and (count is None or n // stride < count)]
+                elif (key == "f_410" and pos in (3, 5)) or (key == "f_412" and pos == 4):
+                    count = evaluate_int_constant(call.args[1 if key == "f_412" else pos - 2])
+                    slots = [(offset, n) for n in sorted(fields) if count is None or n < count]
+                elif key == "f_090" and pos == 1:
+                    continue
+                else:
+                    slots = [(offset, None)]
+            else:
+                continue
+            for slot in slots:
+                if slot not in self.strings:
+                    continue
+                for literal in self.literals(block, index, slot):
+                    arg = _literal_argument(literal, pos, lines)
+                    if arg is not None:
+                        yield arg
+
+
 def analyze_calls(lines):
     with builtin_resolver_scope():
         return _analyze_calls(lines)
@@ -210,6 +303,7 @@ def _analyze_calls(lines):
                 ignore_config, call_observer=observe)
             for block in split_basic_blocks(function, module.source_type)]
         finalize_cfg(blocks)
+        buffers = _BufferSources(blocks)
         lifted = Function(function.name, "void", arities.get(function.name, 0), blocks=blocks)
         local_assignments = [stmt for block in blocks for stmt in block.body
             if isinstance(stmt, AssignStmt) and isinstance(stmt.target, LocalVar)]
@@ -237,6 +331,11 @@ def _analyze_calls(lines):
                 for item, call in events.pop((id(block), index), ()):
                     args = [arg for pos, expr in enumerate(call.args, 1)
                         if (arg := _literal_argument(expand_expr_with_reaching_values(expr, state) if state else expr, pos, lines)) is not None]
+                    if buffers.writes and any(isinstance(expr, (AddressOf, LocalVar)) for expr in call.args):
+                        direct = {arg.position for arg in args}
+                        args.extend(arg for arg in buffers.arguments(call, block, index, lines)
+                                    if arg.position not in direct)
+                        args.sort(key=lambda arg: (arg.position, arg.line_index))
                     selection = selections.get(index)
                     outline_position = 3 if selection is not None and len(call.args) >= 3 else None
                     if selection is not None:
@@ -285,7 +384,7 @@ def is_standard(call):
         return True
     if call.v0:
         return call.function in {"f_010", "f_014", "f_PrintMessage", "f_SetName"}
-    return canonical_function(call.function) == "f_140"
+    return canonical_function(call.function) in {"f_140", "f_143"}
 
 
 def _short_name(text):
@@ -296,21 +395,45 @@ def infer_roles(call, known_names=()):
     roles = {arg.position: "message" for arg in call.arguments}
     if call.selection:
         return {arg.position: "message" if arg.position == call.outline_position else "select" for arg in call.arguments}
+    key = canonical_function(call.function, v0=call.v0)
     if is_selection(call):
+        # Do not export a mask, texture or sound name as a choice by default.
+        if not call.v0 and key in {"f_168", "f_169"}:
+            return {arg.position: "select" if arg.position == 2 else "ignore" for arg in call.arguments}
+        if not call.v0 and key in {"f_17c", "SelectColor", "SelectColorEx"}:
+            outline = {"SelectColor": 6, "SelectColorEx": 5}.get(key)
+            return {arg.position: "message" if arg.position == outline else "ignore" for arg in call.arguments}
         return {arg.position: "select" for arg in call.arguments}
+    if not call.v0 and key in {"f_0fb", "f_0fe", "f_0f6", "f_0f7", "f_0f0", "f_0f3", "f_0d0",
+                                "f_180", "f_1a0", "f_1a8", "f_1a9", "f_1bf", "f_280", "f_2c0",
+                                "DrawBS", "DrawSPR", "DrawScene", "PlaySE", "PlayBGM", "PlayVoice"}:
+        return {arg.position: "ignore" for arg in call.arguments}
+    if not call.v0 and key in {"f_410", "f_412", "f_14b"}:
+        return roles
+    if not call.v0 and key == "f_143":
+        return {arg.position: "name" if arg.position == 1 else "message" for arg in call.arguments}
+    if not call.v0 and key in {"f_15a", "f_1f8", "f_448", "f_449", "f_450", "f_108", "f_109"}:
+        return {arg.position: "name" for arg in call.arguments}
+    if not call.v0 and key == "f_464":
+        return {arg.position: "name" if arg.position == 1 else "ignore" for arg in call.arguments}
+    if not call.v0 and key in {"f_42a", "f_42b"}:
+        return {arg.position: "message" if arg.position == 4 else "ignore" for arg in call.arguments}
+    if not call.v0 and key == "f_428":
+        return {arg.position: "message" if arg.position in (8, 9) and
+                not re.fullmatch(r"(?i)jump_\w+", arg.text) else "ignore" for arg in call.arguments}
     if call.v0:
         if call.function in {"f_014", "f_SetName"}:
             return {arg.position: "name" for arg in call.arguments}
     if not call.v0 and canonical_function(call.function) == "f_140":
         # Engines use both (flags, name, text) and (text, name, flags).
-        args = call.arguments
-        if len(args) >= 2:
-            if args[-1].position == call.arg_count:
-                roles[args[-2].position] = "name"
-            else:
-                roles[args[1].position] = "name"
+        positions = sorted(roles)
+        if len(positions) >= 2:
+            roles[positions[-2] if positions[-1] == call.arg_count else positions[1]] = "name"
         return roles
     args = call.arguments
+    if len(roles) != len(args):
+        # Several values can reach a single parameter on alternative paths.
+        return roles
     for arg in args:
         if arg.text in known_names and _short_name(arg.text):
             roles[arg.position] = "name"
@@ -320,11 +443,6 @@ def infer_roles(call, known_names=()):
                 (re.search(r"[。！？!?「」『』<>]", following) or len(following) >= max(18, len(arg.text) * 3))):
             roles[arg.position] = "name"
     return roles
-
-
-def contains_non_ascii(text):
-    """Keep decoded text with any character outside U+0000..U+007F."""
-    return isinstance(text, str) and not text.isascii()
 
 
 def collect_known_names(calls):
@@ -356,7 +474,7 @@ def describe_calls(calls, rules=None, *, include_all=False):
         group["calls"] += 1
         auto = infer_roles(call, known_names)
         for arg in call.arguments:
-            if not contains_non_ascii(arg.text):
+            if not arg.text.strip():
                 continue
             row = group["arguments"].setdefault(arg.position, {"position": arg.position,
                 "samples": [], "roles": set()})
@@ -372,7 +490,9 @@ def describe_calls(calls, rules=None, *, include_all=False):
             row["auto_role"] = inferred
             row["uncertain"] = len(row.pop("roles")) > 1 or not group["enabled"]
             row["role"] = rules.get(canonical_function(key), {}).get(pos, "auto")
-        group["arguments"] = list(group["arguments"].values())
+        group["arguments"] = [row for _, row in sorted(group["arguments"].items())]
+        if group["arguments"] and all(split_role_spec(row["role"])[0] == "ignore" for row in group["arguments"]):
+            group["enabled"] = False
         if include_all or group["arguments"]:
             result.append(group)
     return result

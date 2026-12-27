@@ -170,6 +170,8 @@ def parse_signature_prototype(prototype: str, default_source: str, aliases: tupl
 
 def _signature_to_entry(signature: Signature) -> dict[str, object]:
     payload: dict[str, object] = {"prototype": format_signature_prototype(signature)}
+    if signature.source == "game":
+        payload["source"] = "game"
     if signature.aliases:
         payload["aliases"] = list(signature.aliases)
     return payload
@@ -191,7 +193,7 @@ def _signatures_from_entries(entries: list[dict[str, object]], default_source: s
     for entry in entries:
         signature = parse_signature_prototype(
             str(entry.get("prototype", "")),
-            default_source,
+            str(entry.get("source", default_source)),
             tuple(str(alias) for alias in entry.get("aliases", [])),
         )
         signatures[signature.name] = signature
@@ -201,7 +203,7 @@ def _signatures_from_entries(entries: list[dict[str, object]], default_source: s
 def _signature_from_entry(entry: dict[str, object], default_source: str) -> Signature:
     return parse_signature_prototype(
         str(entry.get("prototype", "")),
-        default_source,
+        str(entry.get("source", default_source)),
         tuple(str(alias) for alias in entry.get("aliases", [])),
     )
 
@@ -487,7 +489,7 @@ def _iter_calls_with_usage(
     def visit(expr: Expr, expected_type: str) -> None:
         if isinstance(expr, CallExpr):
             calls.append((expr, expected_type))
-            signature = fallback_library.get(expr.callee)
+            signature = fallback_library.get(expr.builtin_opcode or expr.callee)
             for index, child in enumerate(expr.args):
                 child_type = (
                     signature.params[index].type_name
@@ -631,6 +633,7 @@ def collect_external_signatures(
         raise ValueError("module_user_signatures must match modules")
     shared_user_names = set((known_user_signatures or {}).keys())
     all_module_user_names = {function.name for module in modules for function in module.functions}
+    declared: dict[str, Signature] = {}
     observed_arg_counts: dict[str, int] = {}
     observed_param_type_votes: dict[str, list[Counter[str]]] = {}
     observed_return_type_votes: dict[str, Counter[str]] = {}
@@ -651,7 +654,10 @@ def collect_external_signatures(
                     for expr, return_type_hint in _iter_calls_with_usage(stmt, fallback_library):
                         if expr.callee in user_names:
                             continue
-                        fallback_signature = fallback_library.get(expr.callee)
+                        fallback_signature = fallback_library.get(expr.builtin_opcode or expr.callee)
+                        if fallback_signature and fallback_signature.source == "game":
+                            declared[fallback_signature.name] = fallback_signature
+                            continue
                         canonical_name = fallback_signature.name if fallback_signature is not None else expr.callee
                         observed_arg_counts[canonical_name] = max(
                             observed_arg_counts.get(canonical_name, 0),
@@ -679,7 +685,7 @@ def collect_external_signatures(
             ),
         )
         for name, arg_count in sorted(observed_arg_counts.items())
-    }
+    } | declared
 
 
 def build_project_definitions(

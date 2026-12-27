@@ -4,7 +4,7 @@ import json
 import re
 import tempfile
 from pathlib import Path
-from .dialog_analysis import analyze_calls, canonical_function, parse_rules, infer_roles, is_standard, describe_calls, contains_non_ascii, split_role_spec, assign_pair_groups, collect_known_names
+from .dialog_analysis import analyze_calls, canonical_function, parse_rules, infer_roles, is_standard, split_role_spec, assign_pair_groups, collect_known_names
 from . import asdis
 from ...bsd2c.asm_parser import strip_inline_comment
 
@@ -20,6 +20,9 @@ def _toolkit_root():
 
 def _split_dialog_message_suffix(text):
     value = '' if text is None else str(text)
+    # A literal period is punctuation in English. Keep it visible to the translator.
+    if value.isascii() and value.endswith("."):
+        return value, ""
     suffix_chars = []
     while value and value[-1] in DIALOG_CONTROL_SUFFIX_CHARS:
         suffix_chars.append(value[-1])
@@ -40,7 +43,7 @@ def _make_dialog_entry(
     user_func_name=None
 ):
     visible_message, message_suffix = _split_dialog_message_suffix(message)
-    if visible_message == "　" and not message_suffix:
+    if message_line_index is not None and not visible_message.strip():
         return None
     entry = {
         "name": name,
@@ -164,12 +167,12 @@ def extract_dialog_entries(lines, user_function_names=None, *, calls=None):
             for pos, role in roles.items():
                 if role == "message" and pos not in pair_ids:
                     pair_ids[pos] = pending_name[1]
-        # Hidden ASCII resource parameters must not determine pair direction.
+        # Only nonempty, enabled arguments participate in name/message pairing.
         visible_roles = {arg.position: roles[arg.position] for arg in call.arguments
-            if contains_non_ascii(arg.text) and arg.position in roles}
+            if arg.text.strip() and arg.position in roles}
         pair_ids = assign_pair_groups(visible_roles, pair_ids)
-        names = [(arg, pair_ids.get(arg.position)) for arg in call.arguments if roles.get(arg.position) == "name"]
-        messages = [arg for arg in call.arguments if roles.get(arg.position) in {"message", "select"}]
+        names = [(arg, pair_ids.get(arg.position)) for arg in call.arguments if arg.text.strip() and roles.get(arg.position) == "name"]
+        messages = [arg for arg in call.arguments if arg.text.strip() and roles.get(arg.position) in {"message", "select"}]
         if call.v0 and call.function in {"f_014", "f_SetName"}:
             if pending_name:
                 append_entry(pending_name[0], None, "name", pending_name[2], pending_name[1])
@@ -181,8 +184,14 @@ def extract_dialog_entries(lines, user_function_names=None, *, calls=None):
             names = [(pending_name[0], pending_name[1]), *names]
             pending_name = None
         numbered_names = {}
+        ambiguous = set()
         for name, pair_id in names:
             if pair_id:
+                if pair_id in numbered_names and numbered_names[pair_id].position == name.position:
+                    # A conditional name has multiple sources. Keep each editable,
+                    # without guessing which alternative belongs to this message.
+                    ambiguous.add(pair_id)
+                    continue
                 if pair_id in numbered_names:
                     raise ValueError(tr('{0} 的配对编号 {1} 对应多个姓名参数，请使用不同编号', call.function, pair_id))
                 numbered_names[pair_id] = name
@@ -191,7 +200,7 @@ def extract_dialog_entries(lines, user_function_names=None, *, calls=None):
             pair_id = pair_ids.get(arg.position) if roles[arg.position] == "message" else None
             name = None
             if roles[arg.position] == "message":
-                if pair_id is not None:
+                if pair_id is not None and pair_id not in ambiguous:
                     name = numbered_names.get(pair_id)
             if name is not None:
                 consumed_names.add((name.line_index, name.literal_index))
@@ -214,7 +223,7 @@ def filter_dialog_entries(entries):
     for original in entries:
         entry = dict(original)
         for role in ("name", "message"):
-            if contains_non_ascii(entry[role]):
+            if entry[role] and entry[role].strip():
                 continue
             entry[role] = None if role == "name" else ""
             entry[role + "_line_index"] = None

@@ -2,12 +2,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from enum import Enum
 from pathlib import Path
 
 from .builtin_functions import load_builtin_resolver, normalize_opcode, signature_opcode
 
 
-NO_DEFAULT = object()
+class _Missing(Enum):
+    # Identity must survive serialization to and from the worker processes.
+    DEFAULT = 0
+
+
+NO_DEFAULT = _Missing.DEFAULT
 BUILTIN_DEFINITIONS_PATH = Path(__file__).with_name("builtin_defs.json")
 
 

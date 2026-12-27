@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import re
 
+from ..asdis.common.asdis import escape
 from .builtin_functions import builtin_resolver_scope, call_opcode, load_builtin_resolver
 from .integer_semantics import trunc_div, trunc_mod
 
@@ -161,7 +162,7 @@ class EmptyRegion(RegionNode):
 
 
 def escape_string(value: str) -> str:
-    return value.replace("\\", r"\\").replace('"', r'\"')
+    return escape(value)
 
 
 def canonical_callee_name(name: str) -> str:
@@ -852,22 +853,13 @@ def match_select_setup(statements: list[object], index: int) -> tuple[int, list[
     return end, [option.value for option in options], initialize, outline.value if outline else None
 
 
-def render_select_setup(options: list[str], indent: str, include_initialize: bool, outline: str | None) -> list[str]:
-    rendered_options = ", ".join(
-        f"/*{index}:*/ {render_expr(StringLiteral(option))}" for index, option in enumerate(options)
-    )
-    lines: list[str] = []
-    resolver = load_builtin_resolver()
-    if include_initialize:
-        initialize = resolver.display_name("f_164", like="")
-        lines.append(f"{indent}{initialize}();")
-    select = resolver.display_name("f_160", like="")
-    if outline is None:
-        lines.append(f"{indent}{select}({rendered_options});")
-    else:
-        rendered_outline = render_expr(StringLiteral(outline))
-        lines.append(f"{indent}{select}({rendered_options}, /*outline:*/ {rendered_outline});")
-    return lines
+def render_select_setup(call: CallExpr, options: list[StringLiteral], indent: str) -> str:
+    # The stack buffer is a single array argument. Preserve the actual callee,
+    # count and optional outline (including an explicit null or empty string).
+    values = ", ".join(render_expr(option) for option in options)
+    args = [render_expr(call.args[0]), f"((char*[]){{{values}}})"]
+    args.extend(render_expr(arg) for arg in call.args[2:])
+    return f"{indent}{call.callee}({', '.join(args)});"
 
 
 def iter_stmt_expressions(stmt) -> list[Expr]:
@@ -1044,6 +1036,8 @@ def collect_function_local_layout(function: Function) -> tuple[dict[int, str], d
     array_sizes: dict[int, int] = {}
     statements = list(iter_rendered_statements(function))
     index_bounds = collect_local_index_upper_bounds(statements)
+    returned_buffers: set[int] = set()
+    cleared_bytes: dict[int, int] = {}
 
     def note_local(offset: int, type_name: str | None = None) -> None:
         if offset not in local_types:
@@ -1052,6 +1046,13 @@ def collect_function_local_layout(function: Function) -> tuple[dict[int, str], d
             local_types[offset] = "char*"
 
     def visit(expr: Expr) -> None:
+        if isinstance(expr, CallExpr) and call_opcode(expr) == "f_081" and len(expr.args) == 2:
+            dest, size = expr.args
+            if isinstance(dest, AddressOf) and isinstance(dest.target, LocalVar):
+                length = evaluate_int_constant(size)
+                if length is not None:
+                    offset = dest.target.offset
+                    cleared_bytes[offset] = max(cleared_bytes.get(offset, 0), length)
         if isinstance(expr, LocalVar):
             note_local(expr.offset)
             return
@@ -1071,9 +1072,23 @@ def collect_function_local_layout(function: Function) -> tuple[dict[int, str], d
     for stmt in statements:
         if isinstance(stmt, AssignStmt) and isinstance(stmt.target, LocalVar) and isinstance(stmt.value, StringLiteral):
             note_local(stmt.target.offset, "char*")
+        if isinstance(stmt, ReturnStmt) and function.return_type == "char*":
+            if isinstance(stmt.value, AddressOf) and isinstance(stmt.value.target, LocalVar):
+                returned_buffers.add(stmt.value.target.offset)
         for expr in iter_stmt_expressions(stmt):
             walk_expr(expr, visit)
 
+    # Frame offsets count bytes down from BASE. A char buffer spans the gap to
+    # the preceding slot. Keep returned strings alive beyond the C function.
+    previous = 0
+    for offset in sorted(local_types):
+        if offset > previous and (offset in function.string_buffers or offset in returned_buffers):
+            local_types[offset] = "static char" if offset in returned_buffers else "char"
+            array_sizes[offset] = max(offset - previous, cleared_bytes.get(offset, 0))
+        elif offset in array_sizes and offset in cleared_bytes:
+            # ClearMemory covers the whole allocation, including unused fields.
+            array_sizes[offset] = max(array_sizes[offset], (cleared_bytes[offset] + 3) // 4)
+        previous = offset
     return local_types, array_sizes
 
 
@@ -1177,7 +1192,7 @@ def build_registered_label_target_map(function: Function) -> dict[str, str]:
 
     for block_index, block in enumerate(function.blocks):
         terminator = block.terminator
-        if not isinstance(terminator, BranchStmt) or not terminator.jump_if_false:
+        if not isinstance(terminator, BranchStmt) or terminator.jump_if_false:
             continue
         target_index = index_by_label.get(terminator.target)
         if target_index is None or target_index >= block_index:
@@ -1473,6 +1488,12 @@ class StructuredEmitter:
         self.required_label_refs = missing_required_labels
         if missing_required_labels:
             lines = self.render_region_node(root, "    ")
+            if required_label_refs.difference(self.collect_rendered_labels(lines)):
+                # A structured region swallowed an independently reachable block.
+                self.required_label_refs = self.explicit_label_refs
+                lines = []
+                for index in range(len(self.blocks)):
+                    lines.extend(self.render_block_fallback(index, "    "))
         return lines
 
     def collect_emitted_goto_label_refs(self, lines: list[str]) -> set[str]:
@@ -2556,6 +2577,13 @@ class StructuredEmitter:
             if false_index is None or false_index <= case_index or false_index > end:
                 return None
 
+            # The compact case-chain renderer only consumes the condition and
+            # one fallthrough block per case.  A later false target can jump
+            # over separately addressed case bodies, which must remain in the
+            # outer region so their labels and statements are emitted.
+            if false_index != case_index + 1:
+                return None
+
             if false_index == end:
                 if len(cases) < 2:
                     return None
@@ -2566,13 +2594,6 @@ class StructuredEmitter:
             if is_comment_only(false_block.body) and isinstance(false_terminator, BranchStmt) and false_terminator.jump_if_false:
                 current_index = false_index
                 continue
-
-            # The compact case-chain renderer only consumes the condition and
-            # one fallthrough block per case.  A later false target can jump
-            # over separately addressed case bodies, which must remain in the
-            # outer region so their labels and statements are emitted.
-            if false_index != case_index + 1:
-                return None
 
             skip_index: int | None = None
             if (
@@ -2931,10 +2952,12 @@ class StructuredEmitter:
             lines.append(f"{block.label}:")
         index = 0
         while index < len(block.body):
-            select_setup = match_select_setup(block.body, index)
+            select_setup = match_select_setup_sources(block.body, index)
             if select_setup is not None:
-                next_index, options, include_initialize, outline = select_setup
-                lines.extend(render_select_setup(options, indent, include_initialize, outline))
+                next_index, options, include_initialize, _ = select_setup
+                if include_initialize:
+                    lines.extend(render_stmt(block.body[index], indent))
+                lines.append(render_select_setup(block.body[next_index - 2].value, options, indent))
                 index = next_index
                 continue
 

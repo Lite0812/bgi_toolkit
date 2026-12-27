@@ -11,7 +11,7 @@ import sys
 from typing import Callable, Iterable, Literal
 
 from .builtin_functions import builtin_resolver_scope
-from .asm_parser import AssemblyModule, parse_assembly_file
+from .asm_parser import AssemblyModule, AsmInstruction, parse_assembly_file
 from .definitions import (
     ProjectDefinitions,
     build_project_definitions,
@@ -27,7 +27,8 @@ from .emitter import emit_module as emit_c_module
 from .ignore_config import IgnoreBuiltinConfig
 from .ir import Module
 from .ir_text import format_module_ir
-from .lifter import lift_module
+from .lifter import infer_function_arg_count, lift_module
+from .game_declarations import load_game_declarations
 from .rpy_emitter import (
     RpyEmitOptions,
     RpyProjectScript,
@@ -142,11 +143,15 @@ def _group_source_paths_by_definitions(
 def _build_effective_signature_library(
     builtin_library: SignatureLibrary,
     project_definitions: ProjectDefinitions,
+    game_system: dict[str, Signature] | None = None,
 ) -> SignatureLibrary:
-    if not project_definitions.external_signatures:
+    if not project_definitions.external_signatures and not game_system:
         return builtin_library
     merged_overrides: list[Signature] = []
     for signature in project_definitions.external_signatures.values():
+        if signature.source == "game":
+            merged_overrides.append(signature)
+            continue
         builtin_signature = builtin_library.get(signature.name)
         merged_aliases = tuple(dict.fromkeys((*((builtin_signature.aliases) if builtin_signature is not None else ()), *signature.aliases)))
         merged_overrides.append(
@@ -163,6 +168,7 @@ def _build_effective_signature_library(
         [
             *builtin_library.signatures(),
             *merged_overrides,
+            *(game_system or {}).values(),
         ]
     )
 
@@ -658,8 +664,9 @@ def _decompile_scoped_group(
     inference_progress_callback: Callable[[int, int, int, Path], None] | None,
 ) -> tuple[dict[int, DecompileResult], ProjectDefinitions]:
     project_definitions = load_project_definitions(definitions_path)
-    signature_library = _build_effective_signature_library(builtin_library, project_definitions)
     requested_paths = [path.resolve() for _, path in group]
+    game = load_game_declarations(requested_paths[0].parent)
+    signature_library = _build_effective_signature_library(builtin_library, project_definitions, game.system)
     all_paths, import_graph = _load_import_graph(requested_paths, parsed_modules)
     source_keys = _build_source_definition_keys(all_paths, project_definitions)
     stored_local_signatures = {
@@ -667,6 +674,25 @@ def _decompile_scoped_group(
         for path in all_paths
     }
 
+    for path in all_paths:
+        name = path.name.lower().removesuffix(".txt").removesuffix(".bsd")
+        declarations = game.scripts.get(name, {})
+        stored = stored_local_signatures[path]
+        # Older sources (or definitions saved for another build) are hints.
+        # A script's argument slots and return instructions come from the BSD.
+        for function in parsed_modules[path].functions:
+            previous = stored.get(function.name)
+            signature = declarations.get(function.name, previous)
+            if signature is None or signature.source != "game":
+                continue
+            returns_value = any(
+                isinstance(item, AsmInstruction) and item.opcode == "f_01d"
+                for item in function.items
+            )
+            if signature.arg_count == infer_function_arg_count(function) and signature.returns_value == returns_value:
+                stored[function.name] = signature
+            elif previous and previous.source == "game":
+                del stored[function.name]
     definitions_cover_graph = bool(project_definitions.files) and all(
         find_file_definitions(project_definitions, path, source_keys[path]) is not None
         for path in all_paths
@@ -691,6 +717,10 @@ def _decompile_scoped_group(
             inference_progress_callback,
         )
 
+    for path in all_paths:
+        local_signatures[path].update(
+            (name, sig) for name, sig in stored_local_signatures[path].items() if sig.source == "game"
+        )
     visible_signatures = {
         path: _visible_user_signatures(path, import_graph, local_signatures)
         for path in all_paths
@@ -748,6 +778,13 @@ def _decompile_scoped_group(
         source_keys=source_keys,
         visible_user_signatures=final_visible_signatures,
     )
+    for path in all_paths:
+        item = find_file_definitions(aggregated_definitions, path, source_keys[path])
+        if item:
+            for name, signature in local_signatures[path].items():
+                if signature.source == "game" and name in item[1].user_signatures:
+                    item[1].user_signatures[name] = signature
+                    aggregated_definitions.user_signatures[name] = signature
     indexed_results: dict[int, DecompileResult] = {}
     for index, requested_path in group:
         result = results_by_path[requested_path.resolve()]
